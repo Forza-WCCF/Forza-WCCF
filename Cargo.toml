@@ -136,7 +136,7 @@ codegen-units = 4
 # engine that hit the flagged files). "s" with sixteen units read flagged on its first analysis and undetected 40 s
 # later (febadbb0), so it was not taken. Measure a build with a VirusTotal analysis before changing this again
 # (docs/RELEASING.md, "Antivirus verdicts"); lto and panic cannot be set per package.
-opt-level = "z"
+opt-level = "s"
 codegen-units = 8
 
 # The setup wizard is the other big eframe program players download: same reason and same lever as the Launcher above,
