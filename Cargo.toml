@@ -137,7 +137,7 @@ codegen-units = 4
 # later (febadbb0), so it was not taken. Measure a build with a VirusTotal analysis before changing this again
 # (docs/RELEASING.md, "Antivirus verdicts"); lto and panic cannot be set per package.
 opt-level = "z"
-codegen-units = 8
+codegen-units = 4
 
 # The setup wizard is the other big eframe program players download: same reason and same lever as the Launcher above,
 # and it needs no speed.
