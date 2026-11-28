@@ -125,7 +125,7 @@ pub fn same_form(path: &Path) -> String {
     let mut rest = Vec::new();
     let mut at = full.as_path();
     let resolved = loop {
-        if let Ok(real) = fs::canonicalize(at) {
+        if let Ok(real) = final_path(at) {
             break long_name(&real);
         }
         match (at.parent(), at.file_name()) {
@@ -149,6 +149,22 @@ pub fn same_form(path: &Path) -> String {
         None => text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned(),
     };
     normcase(Path::new(&text))
+}
+
+/// fs::canonicalize without Rust 1.100's QueryDosDeviceW/GetLogicalDrives fallback (antivirus shape test only):
+/// the handle's final path in the DOS form, as canonicalize answers when the volume has a drive letter.
+fn final_path(path: &Path) -> std::io::Result<PathBuf> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, GetFinalPathNameByHandleW};
+    let file = fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)?;
+    let mut buf = vec![0u16; 32_768];
+    // SAFETY: a live handle; the buffer and its length go together.
+    let n = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
+    if n == 0 || n >= buf.len() {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(PathBuf::from(OsString::from_wide(&buf[..n])))
 }
 
 /// An existing path with its 8.3 short names expanded (GetLongPathNameW); the path itself if Windows would not say.
