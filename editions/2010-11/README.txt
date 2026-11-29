@@ -28,7 +28,7 @@ LAUNCHER
   UPDATE    lists the published releases: pick one, then UPDATE. The game is set up again by itself; your clubs, keys
             and settings in data\ are kept. Once a day the Launcher looks for a newer release and says when one
             is out.
-  DETAILS   what the Launcher did, with Copy and SAVE LOGS.
+  DETAILS   what the Launcher did, with Copy and Save logs.
   The language at the top right sets the Launcher and the game's text (see GAME TEXT). The game follows it at the
   next PLAY.
 
@@ -41,7 +41,8 @@ PLAY
   Put your club card in soon after the start to play in the first round. To change the time, edit FIX_REST_ENTRY_TIME
   (seconds) in local\ctrl_user_option.conf in the game folder.
   Your club is saved in data\save\seat1_club.bin. Back it up.
-  The version is at the top right of the game. Give it when you report a problem.
+  The Forza-WCCF version is under the edition at the bottom left of seat 1's window, and in SETTINGS under NOW. Give
+  it when you report a problem.
 
 KEYS
   Click seat 1's window first. Keys count only while a game window is in front.
@@ -62,7 +63,7 @@ KEYS
 PANEL
   Around seat 1's picture: the cabinet buttons, the formation board and the pages CARDS, KEYS, SETTINGS, CLUB CARD
   and PAUSE.
-  Formation board: your cards on a table. Drag to move, drop on a card to swap, right-click to take one off.
+  Formation board: your cards on a table. Drag to move, drop on a card to swap, drag off the table to take one off.
   CARDS opens the CARDS page: all 3,909 player cards, search, filters, sort, a slider per stat. A click puts a card
   on your table.
 
@@ -95,9 +96,9 @@ CLUB CARD
     card is ever deleted; the other clubs are in data\save\cards.
   Each club keeps its own formation board. A new club gets a 4-4-2 with the substitutes on the bench. The board sits
   beside the card file (a .board folder). A table that belongs to no card goes to data\save\boards_unknown.
-  CLEAR AND RESTART (under CARD CONDITION, when the card has bad endings): click, then CLICK AGAIN. The game
-  restarts with the bad endings at 0; the old card goes to data\save\backup first. Not during a match. Trade rights
-  or money already lost stay lost.
+  CLEAR AND RESTART (under the card, when the card has bad endings): click, then CLICK AGAIN. The game restarts
+  with the bad endings at 0; the old card goes to data\save\backup first. Not during a match. Trade rights or money
+  already lost stay lost.
   When a contract ends, put the card in again after the last match: the game moves your manager to a new card and you
   make a new club. The old card stays in YOUR CARDS as NOT PLAYABLE.
 
@@ -105,9 +106,9 @@ QUIT
   After a match the club card comes out by itself (or press I). Then close the game window (X or Alt+F4). Everything
   Forza-WCCF started stops too: the projector, the server, its match engines and helpers. data\logs\run_ended.txt
   lists what was stopped. Closing the projector's window does the same.
-  During a match, closing seat 1 ends the match without a save and gives the card a bad ending. The first close only
-  shows a warning; close again within 8 seconds to quit anyway. Closing the projector during a match leaves seat 1
-  playing.
+  During a match, closing seat 1 ends the match without a save and gives the card a bad ending. While your club card
+  is in, closing seat 1 first shows MATCH IN PROGRESS: KEEP PLAYING goes back to the game, QUIT NOW closes it.
+  Closing the projector during a match leaves seat 1 playing.
   A game window that crashes stops nothing else; the projector keeps running. Its log (data\logs\run_seat1.txt or
   run_projector.txt) says what happened.
 
@@ -115,7 +116,8 @@ ONLINE
   Lobby: pick Online under PLAY. Under Server address type a server (HOST or HOST:PORT). ARCADES lists its arcades:
   NAME, PLAYERS (x/8), PING and STATE (OPEN, IN MATCH, FULL, CLOSED, NO ANSWER), with the time to the next ENTRY.
   Filters: Open arcades only, Ping under 150 ms.
-  Pick a row and press JOIN to take a seat, then PLAY. LEAVE gives the seat up. If the game or the Launcher closes,
+  Pick a row and press JOIN to take a seat. Then open Server address and press CONNECT: the game starts on that seat.
+  PLAY on the PLAY tab only brings you back to ONLINE. LEAVE gives the seat up. If the game or the Launcher closes,
   Rejoin (offered for 75 seconds) takes the same seat back. VS ROOMS is greyed out for 2010-11.
   Keys: Up/Down row, Left/Right or Tab list, Enter JOIN, F5 refresh, Esc LEAVE.
   Gamepad: D-pad or left stick move, A = Enter, B = Esc, X = refresh, LB/RB = list.
