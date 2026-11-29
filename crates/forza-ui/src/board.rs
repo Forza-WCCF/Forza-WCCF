@@ -149,8 +149,8 @@ impl Links {
     }
 }
 
-/// The lines the game draws for a link: none below 150, a thin white line from 150, a thick white line from 200, the
-/// golden link at 255.
+/// The lines the 2010-11 client draws for a link (its draw compares, `docs/research/LINKS-2010-11.md` §3.3): none up
+/// to 150, a thin white line 151-200, a thick white line 201-254, the golden link at 255.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
     Thin,
@@ -162,8 +162,8 @@ impl Stage {
     pub fn of(link: u8) -> Option<Stage> {
         match link {
             255 => Some(Stage::Gold),
-            200.. => Some(Stage::Thick),
-            150.. => Some(Stage::Thin),
+            201.. => Some(Stage::Thick),
+            151.. => Some(Stage::Thin),
             _ => None,
         }
     }
