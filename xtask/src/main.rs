@@ -378,15 +378,12 @@ const PANEL_TARGET: &str = "i686-pc-windows-msvc";
 /// The staged kit <- the repository: (kit path, repository path). Whatever is not here does not ship.
 const MAP: &[(&str, &str)] = &[
     ("README.txt", "editions/2010-11/README.txt"),
+    ("README.it.txt", "editions/2010-11/README.it.txt"),
+    ("README.ja.txt", "editions/2010-11/README.ja.txt"),
     ("CHANGELOG.md", "editions/2010-11/CHANGELOG.md"),
     ("fonts", "assets/fonts"), // the panel's fonts (forza-panel font_dir: a fonts\ above its DLL) and their licences
     ("languages", "editions/2010-11/languages"),
-    ("source/README.txt", "native/2010-11/README.txt"),
-    // the sources of the kit's 32-bit programs (wccfk.dll, inject.exe, FPR_Emu.exe)
-    ("source/native/common", "native/common"),
-    ("source/native/hook", "native/hook"),
-    ("source/native/programs", "native/programs"),
-    ("source/launcher", "crates/launcher"),
+    // no source\ (as MAP_1718): `package` writes SOURCE.txt, the repository at the exact commit
 ];
 /// The staged 2017-18 kit <- the repository, same rules as [`MAP`]; later rows overlay earlier ones and a row may be one
 /// file. The kit's programs are not here: `build` compiles them into the staged kit ([`KEEP_1718`]).

@@ -1,7 +1,6 @@
-The source of every program Forza-WCCF 2010-11 ships, and how each is built.  The ZIP carries the built programs; git
-holds only their source.  Every program is Rust, built from the Forza-WCCF repository with cargo xtask (a Windows PC
-with Rust; this ZIP carries only the programs' crates, not the repository's Cargo.toml and Cargo.lock, which pin every
-crate):
+How each program Forza-WCCF 2010-11 ships is built.  The ZIP carries the built programs and SOURCE.txt, which links
+this repository at the commit they were built from; git holds only their source.  Every program is Rust, built from
+the Forza-WCCF repository with cargo xtask (a Windows PC with Rust):
 
     cargo xtask build              every program, staged under target\ (the 2010-11 folder)
     cargo xtask check              the checks that need no game (key driver, panel, hook, guards) and the Rust checks

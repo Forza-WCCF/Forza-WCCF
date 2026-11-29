@@ -19,7 +19,6 @@ pub(crate) fn shipped_docs_no_kit(root: &Path, kits: &[&Path]) -> Result<()> {
                 .filter(|p| p.extension().is_some_and(|e| e == "txt" || e == "md")),
         );
     }
-    docs.push(kits[0].join("source/README.txt")); // 2010-11 only: the 2017-18 ZIP has SOURCE.txt instead
     let src = root.join("crates/installer");
     docs.extend([src.join("README.md"), src.join("CHANGELOG.md")]);
     no_kit_word(&docs)
@@ -44,8 +43,9 @@ pub(crate) fn no_kit_word(files: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-/// The 2017-18 ZIP's SOURCE.txt: where the source of its programs is, at the commit it was built from.
-pub(crate) fn source_txt(version: &str, commit: &str) -> String {
+/// A ZIP's SOURCE.txt (`product`: "Forza-WCCF 2010-11" or "Forza-WCCF 2017-18"): where the source of its programs is,
+/// at the commit it was built from.
+pub(crate) fn source_txt(product: &str, version: &str, commit: &str) -> String {
     let sha = commit.split(' ').next().unwrap_or(commit);
     // a release (1.2.3), not a dev build (1.2.4-dev+<sha>) or a test label
     let tag = if version.starts_with(|c: char| c.is_ascii_digit()) && !version.contains(['-', '+'])
@@ -55,8 +55,8 @@ pub(crate) fn source_txt(version: &str, commit: &str) -> String {
         "Commit".to_owned()
     };
     format!(
-        "Forza-WCCF 2017-18 {version}\r\n\r\n\
-         The source of every program in this folder (Launcher.exe, bin\\, overlay\\):\r\n\
+        "{product} {version}\r\n\r\n\
+         The source of every program in this folder:\r\n\
          https://github.com/Forza-WCCF/Forza-WCCF/tree/{sha}\r\n\
          {tag} {commit}. Licence: MIT or Apache-2.0, your choice.\r\n\r\n\
          Il sorgente di ogni programma in questa cartella: il link qui sopra (licenza MIT o Apache-2.0).\r\n\
@@ -82,13 +82,10 @@ pub(crate) fn package(root: &Path, kit: &Path, name: &str, is_1011: bool) -> Res
         "uncommitted changes in files the kit ships; commit them first:\n{dirty}"
     );
     stage(root, kit, map, keep)?;
-    let mut docs: Vec<PathBuf> = fs::read_dir(kit)?
+    let docs: Vec<PathBuf> = fs::read_dir(kit)?
         .filter_map(|e| Some(e.ok()?.path()))
         .filter(|p| p.extension().is_some_and(|e| e == "txt" || e == "md"))
         .collect();
-    if is_1011 {
-        docs.push(kit.join("source/README.txt"));
-    }
     no_kit_word(&docs)?;
     for p in programs {
         ensure!(
@@ -177,17 +174,18 @@ pub(crate) fn package(root: &Path, kit: &Path, name: &str, is_1011: bool) -> Res
     // what the old kit's list has and the new one's does not
     let version = build_version(root);
     fs::write(kit.join("version.txt"), format!("kit-{version}\r\n"))?;
-    if !is_1011 {
-        let mut commit = cmd!(sh, "git rev-parse HEAD").read()?.trim().to_owned();
-        if !cmd!(sh, "git status --porcelain -- crates native xtask")
-            .read()?
-            .trim()
-            .is_empty()
-        {
-            commit.push_str(" plus uncommitted changes"); // a test build: the programs are not exactly that commit
-        }
-        fs::write(kit.join("SOURCE.txt"), source_txt(version, &commit))?;
+    let mut commit = cmd!(sh, "git rev-parse HEAD").read()?.trim().to_owned();
+    if !cmd!(sh, "git status --porcelain -- crates native xtask")
+        .read()?
+        .trim()
+        .is_empty()
+    {
+        commit.push_str(" plus uncommitted changes"); // a test build: the programs are not exactly that commit
     }
+    fs::write(
+        kit.join("SOURCE.txt"),
+        source_txt(product, version, &commit),
+    )?;
     let mut shipped = BTreeSet::new();
     let mut dirs = BTreeSet::new();
     walk(kit, "", &mut shipped, &mut dirs)?;
