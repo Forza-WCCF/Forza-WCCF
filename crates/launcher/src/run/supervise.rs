@@ -123,7 +123,8 @@ impl Run<'_> {
     }
 
     /// Keeps the run until it is over: a closed game window stops the rest (the card rule permitting), a crash stops
-    /// nothing while another game window runs, RESTART NOW restarts, requests are answered.
+    /// nothing while another game window runs (at home a seat crash stops the run: `rules::windows_left`), RESTART NOW
+    /// restarts, requests are answered.
     pub fn supervise(mut self) -> End {
         self.ui.running(true);
         self.poll_requests();

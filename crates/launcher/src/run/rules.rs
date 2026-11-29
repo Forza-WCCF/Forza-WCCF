@@ -949,6 +949,22 @@ mod tests {
         assert!(!windows_left(false, true, false), "nothing left");
     }
 
+    /// #468: seat 1 crashed while the projector runs, chained as supervise.rs `ended` does.
+    #[test]
+    fn a_seat_crash_stops_a_home_run_and_keeps_an_online_projector() {
+        let seat = "run_seat1.txt";
+        let pairs = [(seat, "  FATAL 0xC0000005\n")];
+        let crashed = logs(&pairs);
+        let stops = |home| after_end(&[seat], windows_left(true, home, true), &crashed).is_none();
+        assert!(stops(true), "home (local, VS): the run stops");
+        assert!(!stops(false), "online: the projector stays for the other PCs' seats");
+        // the card rule does not hold the home stop: seat 1 is down, even with the card in and a session open
+        assert_eq!(card_rule(false, false, Some(true), Session::Open), None);
+        // while seat 1 runs, a card session holds a stop; a server with guests on it is held too
+        assert!(card_rule(true, false, Some(false), Session::Open).is_some());
+        assert!(arcade_rule(false, false, 1).is_some());
+    }
+
     /// test_ended.py
     #[test]
     fn a_closed_window_stops_the_rest_a_crash_does_not() {
