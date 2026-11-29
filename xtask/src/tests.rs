@@ -113,11 +113,23 @@ fn a_deleted_source_makes_the_kit_stale() {
 
 #[test]
 fn source_txt_names_the_tag_only_for_a_version() {
-    let r = source_txt("0.5.1", "abc");
+    let r = source_txt("Forza-WCCF 2010-11", "0.5.1", "abc");
+    assert!(r.starts_with("Forza-WCCF 2010-11 0.5.1\r\n"));
     assert!(r.contains("/tree/abc\r\n") && r.contains("Release tag v0.5.1, commit abc."));
-    let t = source_txt("test", "abc plus uncommitted changes");
+    let t = source_txt("Forza-WCCF 2017-18", "test", "abc plus uncommitted changes");
     assert!(t.contains("/tree/abc\r\n") && !t.contains("Release tag"));
-    assert!(!source_txt("0.5.2-dev+abc", "abc").contains("Release tag"));
+    assert!(!source_txt("Forza-WCCF 2017-18", "0.5.2-dev+abc", "abc").contains("Release tag"));
+}
+
+#[test]
+fn no_zip_ships_source_and_both_have_three_readmes() {
+    // the plain-text injection code in a source\ folder got a ZIP flagged; SOURCE.txt links the repository instead
+    for map in [MAP, MAP_1718] {
+        assert!(map.iter().all(|(to, _)| !to.starts_with("source")));
+        for readme in ["README.txt", "README.it.txt", "README.ja.txt"] {
+            assert!(map.iter().any(|(to, _)| *to == readme), "{readme}");
+        }
+    }
 }
 
 #[test]
