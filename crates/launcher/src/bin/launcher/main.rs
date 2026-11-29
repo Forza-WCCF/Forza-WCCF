@@ -2091,6 +2091,16 @@ fn main() -> ExitCode {
     if args.first().is_some_and(|a| a == launcher::helper::console::ARG) {
         return ExitCode::from(u8::try_from(launcher::helper::console::child_main(&args[1..])).unwrap_or(1));
     }
+    // spike/one-exe-av (P0 antivirus spike, never merged): write the embedded kit ZIP out into the given folder
+    if args.len() == 2 && args[0] == "unpack" {
+        static PAYLOAD: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/payload.zip"));
+        let done = zip::ZipArchive::new(std::io::Cursor::new(PAYLOAD)).and_then(|mut z| z.extract(&args[1]));
+        return if done.is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(3)
+        };
+    }
     if let Some(rest) = server_args(&args) {
         // its log goes to the file the run redirects it to; from a console (--help) it prints there
         if !redirected(STD_OUTPUT_HANDLE) {

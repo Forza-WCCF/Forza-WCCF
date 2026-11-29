@@ -118,6 +118,13 @@ jobs:
           echo "image: $ImageOS $ImageVersion"
           rustc -vV
           for d in "/c/Program Files/Microsoft Visual Studio"/*/*/VC/Tools/MSVC/* "/c/Program Files (x86)/Windows Kits/10/Lib"/*; do echo "$d"; done
+      # spike/one-exe-av (P0, never merged): the Launcher embeds the published 0.7.5 ZIP
+      - name: Spike payload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.7.5 -R "$GITHUB_REPOSITORY" -p 'Forza-WCCF-2017-18-0.7.5.zip' -O crates/launcher/payload.zip
+          echo "142ccc85741012236ae880a737bd0502ada49ebbfabf7af78f41af36b0fbdc47  crates/launcher/payload.zip" | sha256sum -c
       - name: Packages
         run: cargo xtask package 2017-18
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
