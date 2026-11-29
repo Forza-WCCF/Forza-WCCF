@@ -31,7 +31,7 @@ LAUNCHER
   AGGIORNAMENTO    elenca le versioni pubblicate: sceglietene una, poi AGGIORNA. Il gioco viene configurato di nuovo
                    da solo; club, tasti e impostazioni in data\ restano. Una volta al giorno il Launcher cerca una
                    versione più recente e avvisa quando ce n'è una.
-  DETTAGLI         cosa ha fatto il Launcher, con Copia e SALVA I LOG.
+  DETTAGLI         cosa ha fatto il Launcher, con Copia e Salva i log.
   La lingua in alto a destra vale per il Launcher e per i testi del gioco (vedete TESTI DEL GIOCO). Il gioco la segue
   dal GIOCA successivo.
 
@@ -44,7 +44,8 @@ PARTITA
   2 minuti. Inserite la carta club subito dopo l'avvio per giocare nel primo turno. Per cambiare il tempo, modificate
   FIX_REST_ENTRY_TIME (in secondi) in local\ctrl_user_option.conf nella cartella del gioco.
   Il vostro club è salvato in data\save\seat1_club.bin. Fatene una copia.
-  La versione è in alto a destra nel gioco. Indicatela quando segnalate un problema.
+  La versione di Forza-WCCF è sotto l'edizione, in basso a sinistra nella finestra del posto 1, e in IMPOSTAZIONI
+  sotto ADESSO. Indicatela quando segnalate un problema.
 
 TASTI
   Prima cliccate sulla finestra del posto 1. I tasti contano solo quando una finestra del gioco è in primo piano.
@@ -67,8 +68,8 @@ TASTI
 PANNELLO
   Intorno all'immagine del posto 1: i pulsanti del cabinato, la formazione e le pagine CARTE, TASTI, IMPOSTAZIONI,
   CARTA CLUB e PAUSA.
-  Formazione: le vostre carte su un tavolo. Trascinate per spostare, lasciate su una carta per scambiarle, clic destro
-  per toglierne una.
+  Formazione: le vostre carte su un tavolo. Trascinate per spostare, lasciate su una carta per scambiarle, trascinate
+  fuori dal tavolo per toglierne una.
   CARTE apre la pagina CARTE: tutte le 3.909 carte giocatore, ricerca, filtri, ordinamento, un cursore per ogni
   statistica. Un clic mette una carta sul vostro tavolo.
 
@@ -106,7 +107,7 @@ CARTA CLUB
   Ogni club ha la sua formazione. Un club nuovo riceve un 4-4-2 con le riserve in panchina. La formazione sta accanto
   al file della carta (una cartella .board). Un tavolo che non appartiene a nessuna carta va in
   data\save\boards_unknown.
-  AZZERA E RIAVVIA (sotto STATO DELLA CARTA, quando la carta ha chiusure anomale): clic, poi CLICCA ANCORA. Il gioco
+  AZZERA E RIAVVIA (sotto la carta, quando la carta ha chiusure anomale): clic, poi CLICCA ANCORA. Il gioco
   si riavvia con le chiusure anomale a 0; prima la vecchia carta va in data\save\backup. Non durante una partita.
   Diritti di scambio o soldi già persi restano persi.
   Quando un contratto finisce, inserite di nuovo la carta dopo l'ultima partita: il gioco sposta il vostro allenatore
@@ -117,8 +118,8 @@ USCIRE
   anche tutto ciò che Forza-WCCF ha avviato: il proiettore, il server, i suoi motori delle partite e i programmi di
   aiuto. data\logs\run_ended.txt elenca cosa è stato fermato. Chiudere la finestra del proiettore fa lo stesso.
   Durante una partita, chiudere il posto 1 chiude la partita senza salvataggio e dà alla carta una chiusura anomala.
-  La prima chiusura mostra solo un avviso; chiudete di nuovo entro 8 secondi per uscire comunque. Chiudere il
-  proiettore durante una partita lascia giocare il posto 1.
+  Con la carta club inserita, chiudere il posto 1 mostra prima PARTITA IN CORSO: CONTINUA A GIOCARE torna al gioco,
+  ESCI ORA lo chiude. Chiudere il proiettore durante una partita lascia giocare il posto 1.
   Se una finestra del gioco si blocca e si chiude, il resto non si ferma; il proiettore continua. Il suo log
   (data\logs\run_seat1.txt o run_projector.txt) dice cosa è successo.
 
@@ -126,8 +127,9 @@ ONLINE
   Lobby: scegliete Online in PARTITA. In Indirizzo del server scrivete un server (HOST o HOST:PORTA). SALE elenca le
   sue sale: NOME, GIOCATORI (x/8), PING e STATO (APERTA, IN PARTITA, PIENA, CHIUSA, NESSUNA RISPOSTA), con il tempo
   alla prossima ENTRY. Filtri: Solo sale aperte, Ping sotto i 150 ms.
-  Scegliete una riga e premete ENTRA per prendere un posto, poi GIOCA. ESCI lascia il posto. Se il gioco o il Launcher
-  si chiudono, Rientra (offerto per 75 secondi) riprende lo stesso posto. STANZE VS è in grigio per 2010-11.
+  Scegliete una riga e premete ENTRA per prendere un posto. Poi aprite Indirizzo del server e premete CONNETTI: il
+  gioco parte su quel posto. GIOCA nella scheda PARTITA riporta solo a ONLINE. ESCI lascia il posto. Se il gioco o il
+  Launcher si chiudono, Rientra (offerto per 75 secondi) riprende lo stesso posto. STANZE VS è in grigio per 2010-11.
   Tasti: Su/Giù riga, Sinistra/Destra o Tab elenco, Invio ENTRA, F5 aggiorna, Esc ESCI.
   Gamepad: croce direzionale o levetta sinistra per muoversi, A = Invio, B = Esc, X = aggiorna, LB/RB = elenco.
   Ogni PC fa girare solo il proprio cabinato. Senza la lobby: Online in PROSSIMO AVVIO nelle IMPOSTAZIONI. Per
