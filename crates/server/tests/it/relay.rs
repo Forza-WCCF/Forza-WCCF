@@ -112,19 +112,20 @@ fn the_report_says_what_passed_was_dropped_and_rejected() {
     c.report = Duration::from_secs(1);
     let (log, lines) = capture();
     let relay = start(c, log).unwrap();
-    let (a, b) = (udp_client(), udp_client());
+    let (a, a2, b) = (udp_client(), udp_client(), udp_client());
     let stranger = std::net::UdpSocket::bind("127.0.0.2:0").unwrap();
     let send = |s: &std::net::UdpSocket, p: &[u8]| send(s, p, relay.addr());
     send(&a, b"WRL1R\x03");
     send(&b, b"WRL1R\x04");
     send(&a, b"WRL1D\x04\x03x");
     send(&a, b"WRL1D\x06\x03x"); // seat 6 unknown: dropped
+    send(&a2, b"WRL1R\x03"); // the same IP's other port: data picked a's socket, ignored
     send(&stranger, b"WRL1R\x03"); // seat 3 is live: rejected, twice
     send(&stranger, b"WRL1D\x04\x03x");
     let text = wait_for(&lines, |t| t.contains("last 30 s"));
     assert!(text.contains("seat 3 is at 127.0.0.1:"), "{text}");
     assert!(
-        text.contains("last 30 s: 3->4 1; dropped (seat not known): ->6 1; rejected (seat held by another address): seat 3 2"),
+        text.contains("last 30 s: 3->4 1; dropped (seat not known): ->6 1; rejected (seat held by another address): seat 3 2; ignored hello from another port: seat 3 1"),
         "{text}"
     );
     // nobody refreshes: both seats are forgotten at the first report after `forget`

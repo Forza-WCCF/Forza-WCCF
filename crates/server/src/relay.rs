@@ -63,6 +63,8 @@ struct Relay {
     rejects: BTreeMap<u8, u32>,
     /// hellos from another port of a seat's IP, left alone because data picked the seat's socket
     ignored: BTreeMap<u8, u32>,
+    /// seat moves to a new address, for the log's limit
+    moves: BTreeMap<u8, u32>,
 }
 
 impl Relay {
@@ -76,7 +78,7 @@ impl Relay {
         {
             let refused = if a.ip() != addr.ip() {
                 Some((&mut self.rejects, "rejected"))
-            } else if a != addr && !data && d.is_some() {
+            } else if a != addr && !data && d.is_some_and(|d| now - d <= self.cfg.forget) {
                 Some((&mut self.ignored, "ignored"))
             } else {
                 None
@@ -100,7 +102,16 @@ impl Relay {
             }
         }
         if known.is_none_or(|(a, ..)| a != addr) {
-            (self.log)(&format!("seat {seat} is at {}:{}", addr.ip(), addr.port()));
+            let n = self.moves.entry(seat).or_default();
+            *n += 1;
+            // two sockets taking turns on a seat log a few lines per report, not one per packet
+            match *n {
+                ..=3 => (self.log)(&format!("seat {seat} is at {}:{}", addr.ip(), addr.port())),
+                4 => (self.log)(&format!(
+                    "seat {seat} keeps moving - its moves are not logged until the next report"
+                )),
+                _ => {}
+            }
         }
         let last_data = if data {
             Some(now)
@@ -121,6 +132,7 @@ fn run(cfg: RelayConfig, log: Log, sock: UdpSocket, stop: Arc<AtomicBool>) {
         seats: BTreeMap::new(),
         rejects: BTreeMap::new(),
         ignored: BTreeMap::new(),
+        moves: BTreeMap::new(),
     };
     let (mut counts, mut drops) = (BTreeMap::<(u8, u8), u32>::new(), BTreeMap::<u8, u32>::new());
     let mut send_errors = BTreeMap::<u8, u32>::new();
@@ -165,7 +177,7 @@ fn run(cfg: RelayConfig, log: Log, sock: UdpSocket, stop: Arc<AtomicBool>) {
                 }
                 (r.log)(&line);
             }
-            (counts, drops, r.rejects, r.ignored, send_errors) = Default::default();
+            (counts, drops, r.rejects, r.ignored, r.moves, send_errors) = Default::default();
             next_report = now + r.cfg.report;
             let quiet: Vec<u8> = r
                 .seats
@@ -307,6 +319,7 @@ mod tests {
             seats: BTreeMap::new(),
             rejects: BTreeMap::new(),
             ignored: BTreeMap::new(),
+            moves: BTreeMap::new(),
         };
         (r, lines)
     }
@@ -358,6 +371,34 @@ mod tests {
         assert_eq!(r.seats[&2].0, playing);
         assert!(r.claim(2, old, t0 + Duration::from_secs(60), false));
         assert_eq!(r.seats[&2].0, old);
+    }
+
+    /// Review of #470: a socket that played in one match and keeps saying hello must not hold the seat for ever.
+    #[test]
+    fn game_data_older_than_forget_no_longer_holds_the_route() {
+        let (mut r, _) = relay(Edition::E1011);
+        let (old, new) = (at("10.0.0.1:7411"), at("10.0.0.1:17389"));
+        let t0 = Instant::now();
+        assert!(r.claim(2, old, t0, true));
+        for s in [10, 20, 30, 40] {
+            assert!(r.claim(2, old, t0 + Duration::from_secs(s), false));
+        }
+        assert!(r.claim(2, new, t0 + Duration::from_secs(41), false));
+        assert_eq!(r.seats[&2].0, new);
+    }
+
+    #[test]
+    fn a_seat_that_keeps_moving_logs_a_few_lines_per_report() {
+        let (mut r, lines) = relay(Edition::E1011);
+        let t0 = Instant::now();
+        for i in 0..10 {
+            let port = if i % 2 == 0 { 7411 } else { 17389 };
+            let addr = SocketAddr::from(([10, 0, 0, 1], port));
+            assert!(r.claim(1, addr, t0 + Duration::from_millis(i), true));
+        }
+        let log = lines.lock().unwrap().join("\n");
+        assert_eq!(log.matches("seat 1 is at").count(), 3, "{log}");
+        assert_eq!(log.matches("seat 1 keeps moving").count(), 1, "{log}");
     }
 
     #[test]
