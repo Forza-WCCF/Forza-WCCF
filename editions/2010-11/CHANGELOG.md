@@ -12,25 +12,29 @@ game is not included. Newest first; each date is the day that version was built.
   and no longer open TCP 20050.
 
 ### Added
-- Online lobby. Online in Launcher.exe lists the shops of the servers you typed under "Direct address": name, players
-  x/8, ping, language, state and time to the next ENTRY, with filters for language, open only and ping. JOIN takes a
-  seat, LEAVE gives it up, REJOIN takes the same seat back for 75 seconds. Keyboard and gamepad control. VS ROOMS is
-  greyed out. English, Italian and Japanese.
+- Online lobby. Online in Launcher.exe lists the arcades of the server you type under "Server address": name, players
+  x/8, ping, state and time to the next ENTRY, with filters for open arcades and ping. JOIN takes a seat, LEAVE gives
+  it up, Rejoin takes the same seat back for 75 seconds. Keyboard and gamepad control. VS ROOMS is greyed out.
+  English, Italian and Japanese.
 - Pause. P (or the PAUSE button; the key is in KEYS) holds a match for up to 20 seconds. It works only in a match on
   this PC with no other seat linked and no projector running; otherwise the panel gives the reason. The next pause
   waits 10 seconds.
 - The installer's package step sets Forza-WCCF up without Python.
 
 ### Changed
+- The ZIP has SOURCE.txt, a link to the source of every program at the commit it was built from, instead of a
+  `source\` folder: antivirus programs flagged the plain-text code in it. An update removes the old folder's files.
+- README.txt is also in Italian (README.it.txt) and Japanese (README.ja.txt). The typed Launcher.exe commands are under
+  one heading, FOR HOSTS AND TESTERS.
 - No Python in Forza-WCCF: setup, undo, the game's text and the club card steps run inside Launcher.exe. There is no
-  `python\` or `code\` folder and no command-line card editor (`edit.py`). CLEAR BAD ENDINGS and the card switches stay.
-- The formation board shows a card big after the mouse rests on it 1 s (was 3 s). SETTINGS > CARD HOVER sets it to
-  0.5, 1, 2 or 3 s; `hover_delay_ms=` in `data\panel.txt` takes 0 to 5000.
+  `python\` or `code\` folder and no command-line card editor (`edit.py`). CLEAR AND RESTART and the card switches stay.
+- The formation board shows a card big after the mouse rests on it 1 s (was 3 s). SETTINGS > CARD PREVIEW DELAY sets
+  it to 0.5, 1, 2 or 3 s; `hover_delay_ms=` in `data\panel.txt` takes 0 to 5000.
 - `programs\inject.exe` loads the panel into the game again, as before 5.5: 3 s after seat 1's window is up, and
   into the projector once the cabinet is up. Loading it from the hook caused problems. Antivirus programs may flag
   inject.exe.
-- UPDATE no longer looks on GitHub. It says "No update found" until Forza-WCCF has a release site, and Launcher.exe no
-  longer checks for a newer version.
+- UPDATE lists the published 2010-11 releases: pick one, then UPDATE. Once a day Launcher.exe looks for a newer
+  release and says when one is out.
 - First start: Launcher.exe links its folder to C:\Games\Forza-WCCF\2010-2011 (a junction, no administrator rights)
   and restarts from there, so a path with accents or spaces still gives the game a plain path. An existing folder at
   that name is left alone. On a network or FAT drive it runs in place and warns if the path has special characters.
@@ -44,8 +48,8 @@ game is not included. Newest first; each date is the day that version was built.
   off first instead of refusing. Launcher.exe removes the old SETUP.exe.
 - Launcher.exe opened while the game runs offers STOP THE GAME (asks first: during a match it costs a bad ending).
 - RESTART NOW shows Launcher's window while it restarts, with no console.
-- From a command prompt Launcher.exe still takes local, server, remote ADDRESS, debug, stop, status and show, and
-  prints there. The prompt does not wait for it; "start /wait Launcher.exe server" does.
+- For hosts and testers, Launcher.exe still takes local, server, remote ADDRESS, debug, stop, status and show from a
+  command prompt, and prints there (README.txt, FOR HOSTS AND TESTERS).
 - The helpers run with no console window. "Launcher.exe debug" still opens the key driver's window.
 
 ### Fixed
