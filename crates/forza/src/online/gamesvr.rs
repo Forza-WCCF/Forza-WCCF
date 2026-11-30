@@ -10,14 +10,14 @@
 use super::club::team_tag;
 use super::sessions::{Session, Sessions};
 use super::vs::{self, Matcher, VsConfig};
-use crate::service::{Handle, Log, accept_loop, read_some};
+use crate::service::{Handle, Log, accept_loop};
 use chrono::Datelike as _;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashMap;
-use std::io::{self, IoSlice, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1942,6 +1942,9 @@ pub struct Options {
     pub max_per_ip: usize,
     /// Concurrent connections in all; 0 = no limit
     pub max_open: usize,
+    /// A link that sends nothing this long is closed, so a half-open socket (a Wi-Fi drop, a PC switched off) frees
+    /// its slot: a connected control sends cmd 18 every 2 min ([`super::sessions::IDLE`])
+    pub idle: Duration,
     /// Direct VS over the internet (M3); None keeps the local stand-in's behaviour
     pub vs: Option<VsConfig>,
     /// The matcher VS uses, when another service shares it (`forza-server all`: the desk lists its rooms); None =
@@ -1965,6 +1968,7 @@ impl Default for Options {
             dump: true,
             max_per_ip: 0,
             max_open: 0,
+            idle: Duration::from_secs(10 * 60),
             vs: None,
             matcher: None,
             sessions: None,
@@ -1985,13 +1989,36 @@ fn frame_len(header: &[u8]) -> Result<usize, usize> {
     if n > MAX_FRAME { Err(n) } else { Ok(n) }
 }
 
-/// Fills `buf` from the link; false when the peer closed (or `stop` is set) first.
-fn fill(conn: &mut TcpStream, buf: &mut [u8], stop: &AtomicBool) -> io::Result<bool> {
-    let mut at = 0;
+/// Fills `buf` from the link; false when the peer closed (or `stop` is set) first, Err when no byte came for `idle`.
+fn fill(
+    conn: &mut TcpStream,
+    buf: &mut [u8],
+    stop: &AtomicBool,
+    idle: Duration,
+) -> io::Result<bool> {
+    let (mut at, mut last) = (0, Instant::now());
     while at < buf.len() {
-        match read_some(conn, &mut buf[at..], stop)? {
-            0 => return Ok(false),
-            n => at += n,
+        if stop.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        match conn.read(&mut buf[at..]) {
+            Ok(0) => return Ok(false),
+            Ok(n) => (at, last) = (at + n, Instant::now()),
+            // the 100 ms read timeout of accept_loop
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                if last.elapsed() >= idle {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("nothing for {} s, closing", idle.as_secs()),
+                    ));
+                }
+            }
+            Err(e) => return Err(e),
         }
     }
     Ok(true)
@@ -2035,6 +2062,7 @@ pub fn spawn_opts(
         dump,
         max_per_ip,
         max_open,
+        idle,
         vs,
         matcher,
         sessions,
@@ -2094,7 +2122,7 @@ pub fn spawn_opts(
         // frames in the current second (since .0): past MAX_RATE the link waits the second out
         let mut rate = (Instant::now(), 0u32);
         loop {
-            match fill(&mut conn, &mut head[have..], &flag) {
+            match fill(&mut conn, &mut head[have..], &flag, idle) {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(e) => {
@@ -2124,7 +2152,7 @@ pub fn spawn_opts(
                 }
             };
             payload.resize(size - 40, 0);
-            match fill(&mut conn, &mut payload, &flag) {
+            match fill(&mut conn, &mut payload, &flag, idle) {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(e) => {

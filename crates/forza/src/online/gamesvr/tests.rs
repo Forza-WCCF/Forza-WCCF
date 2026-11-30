@@ -2224,3 +2224,30 @@ fn raw_files_are_bounded() {
         "200 .bin files and the store"
     );
 }
+
+/// A link that sends nothing for `idle` is closed and frees its slot; one that keeps sending within it is not.
+#[test]
+fn an_idle_link_is_closed() {
+    use std::io::Read;
+    let (_svc, link, _dir) = serve(Options {
+        dump: false,
+        max_per_ip: 1,
+        idle: Duration::from_millis(800),
+        ..Options::default()
+    });
+    let mut busy = link();
+    for _ in 0..4 {
+        echoes(&mut busy, 1);
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    drop(busy);
+    std::thread::sleep(Duration::from_millis(300));
+    let mut quiet = link();
+    assert_eq!(
+        quiet.read(&mut [0u8; 8]).unwrap(),
+        0,
+        "closed by the server"
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    echoes(&mut link(), 1);
+}

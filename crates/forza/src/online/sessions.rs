@@ -71,7 +71,7 @@ impl Seat {
 
 /// How long a connection may send nothing before its cards and plays stop counting: a connected PC sends cmd 18 every
 /// 2 min, in play too (ovh1 log, 2026-11-03), so 5 min is two missed beats. Keeps half-open sockets (a Wi-Fi drop, a
-/// laptop asleep) off the lobby count until the TCP stack reaps them.
+/// laptop asleep) off the lobby count until the game server closes them (`gamesvr::Options::idle`, 10 min).
 pub const IDLE: Duration = Duration::from_secs(5 * 60);
 
 /// Seats one connection holds: an arcade's control relays at most 8 terminals; a 271 on another slot past them is
