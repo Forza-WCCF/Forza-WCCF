@@ -331,6 +331,7 @@ fn start_gmsvr(
         matcher,
         sessions,
         no_timed_cups: g.no_timed_cups,
+        ..Default::default()
     };
     let mut handles = Vec::new();
     if let Some(cfg) = o.vs {
