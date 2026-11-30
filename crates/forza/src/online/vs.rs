@@ -828,10 +828,15 @@ mod tests {
         }
         assert_eq!((r.probed.len(), r.rate.len()), (MAX_SOURCES, 0));
         assert_eq!(said.lock().unwrap().len(), PROBE_LINES as usize);
+        assert_eq!(
+            r.step(&relay(src(1)), src(0), t, &log),
+            Reflect::Relay(src(1))
+        );
+        assert_eq!(r.rate.len(), 1, "a prober's rate entry");
         let later = t + PROBED_FOR;
         let (a, b) = (src(7_000_000), src(7_000_001));
         r.step(&probe, a, later, &log);
-        assert_eq!(r.probed.len(), 1, "swept");
+        assert_eq!((r.probed.len(), r.rate.len()), (1, 0), "both swept");
         r.step(&probe, b, later, &log);
         assert_eq!(r.step(&relay(b), a, later, &log), Reflect::Relay(b));
         assert_eq!(r.rate.len(), 1);
