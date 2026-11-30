@@ -1815,7 +1815,8 @@ impl Vs {
             201 => vs::fill_login(body, &self.cfg),
             // vslink (docs/ARCHITECTURE.md "Online"): status 1 = accepted
             // +36..+52: the lobby VS room's ticket, when the run has one; +52..+72 the det-math token, from newer
-            // vslinks (vs::hello_payload). Status 2 (to a hello with a token only): its room partner's engine differs
+            // vslinks (vs::hello_payload). Status 2 (to a hello with a token only): its room partner's engine differs;
+            // 0: not kept (the links are full), vslink says "refused" and repeats it a minute later
             900 if payload.len() >= 36 => {
                 let id = payload[4..36].try_into().unwrap();
                 let field = |r| {
@@ -1828,16 +1829,16 @@ impl Vs {
                         .filter(|s| !s.is_empty())
                 };
                 let (ticket, dmath) = (field(vs::HELLO_TICKET), field(vs::HELLO_DMATH));
-                let differs = self
+                let kept = self
                     .matcher
                     .hello(peer, id, ticket.as_deref(), dmath.as_deref(), t);
                 put(
                     body,
                     4,
-                    if differs && dmath.is_some() {
-                        vs::HELLO_DMATH_DIFFERS
-                    } else {
-                        1
+                    match kept {
+                        None => 0,
+                        Some(true) if dmath.is_some() => vs::HELLO_DMATH_DIFFERS,
+                        Some(_) => 1,
                     },
                 );
             }
@@ -1845,7 +1846,7 @@ impl Vs {
                 let id = payload[8..40].try_into().unwrap();
                 let ok = self
                     .matcher
-                    .register(u32_at(payload, 0), u16_at(payload, 4), id, t);
+                    .register(peer, u32_at(payload, 0), u16_at(payload, 4), id, t);
                 put(body, 4, u32::from(ok));
             }
             904 if payload.len() >= 6 => {

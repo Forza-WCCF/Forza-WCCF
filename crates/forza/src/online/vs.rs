@@ -28,8 +28,10 @@ pub const WINDOW_SECS: u32 = 40;
 /// Waiting 243 entries in all, and from one address (an arcade's seats; a vslink PC has one).
 const MAX_ENTRIES: usize = 256;
 const MAX_ENTRIES_PER_PEER: usize = 8;
-/// vslink PCs, token registrations, room tickets and engine tokens each kept at once ([`Links`]).
+/// vslink PCs, EndpointIds and token registrations each kept at once ([`Links`]).
 const MAX_LINKS: usize = 1024;
+/// EndpointIds and token registrations one address may hold: an arcade's PCs behind one NAT, 8 seats each.
+const MAX_LINKS_PER_PEER: usize = 64;
 /// An entry lives this long after its 243 or its last 245: the control polls every 10 s, [`POLLS`] times (there is no
 /// other cancel message).
 const ENTRY_TTL: Duration = Duration::from_secs(10 * POLLS as u64 + 20);
@@ -126,7 +128,10 @@ const LINK_TTL: Duration = Duration::from_secs(600);
 #[derive(Debug, Default)]
 struct Links {
     capable: HashMap<IpAddr, Instant>,
-    ids: HashMap<(u32, u16), ([u8; 32], Instant)>,
+    /// Each EndpointId's address and last hello; `tickets` and `engines` hold only ids kept here.
+    peers: HashMap<[u8; 32], (IpAddr, Instant)>,
+    /// token -> the EndpointId it registered, when, and the address that registered it
+    ids: HashMap<(u32, u16), ([u8; 32], Instant, IpAddr)>,
     tickets: HashMap<[u8; 32], (String, Instant)>,
     rooms: HashMap<String, u64>,
     engines: HashMap<[u8; 32], (String, Instant)>,
@@ -150,7 +155,7 @@ impl Links {
         let ticket = self
             .ids
             .get(&e.addr())
-            .and_then(|(id, _)| self.tickets.get(id));
+            .and_then(|(id, ..)| self.tickets.get(id));
         match ticket {
             None => Pool::Open,
             Some((t, _)) => self.rooms.get(t).map_or(Pool::Lost, |r| Pool::Room(*r)),
@@ -159,7 +164,7 @@ impl Links {
 
     /// The det-math token the entry's PC sent in its hello; None for an older vslink, or a PC without vslink.
     fn engine(&self, e: &Entry) -> Option<&str> {
-        let (id, _) = self.ids.get(&e.addr())?;
+        let (id, ..) = self.ids.get(&e.addr())?;
         self.engines.get(id).map(|(d, _)| d.as_str())
     }
 }
@@ -283,8 +288,9 @@ impl Matcher {
     }
 
     /// A 900: `ip` runs vslink as EndpointId `id`; `ticket` is the lobby room ticket its hello carried (a hello
-    /// without one takes the id back to the open pool), `dmath` its det-math token (None: an older vslink). True when
-    /// another PC in the same lobby room holds a different token (or none): the room's two PCs will not pair.
+    /// without one takes the id back to the open pool), `dmath` its det-math token (None: an older vslink). Some(true)
+    /// when another PC in the same lobby room holds a different token (or none): the room's two PCs will not pair.
+    /// None when the hello is not kept: [`MAX_LINKS`] PCs or ids are known, or `ip` holds [`MAX_LINKS_PER_PEER`] ids.
     pub fn hello(
         &self,
         ip: IpAddr,
@@ -292,26 +298,28 @@ impl Matcher {
         ticket: Option<&str>,
         dmath: Option<&str>,
         now: Instant,
-    ) -> bool {
+    ) -> Option<bool> {
         let mut l = self.links();
         l.capable.retain(|_, t| now.duration_since(*t) < LINK_TTL);
+        l.peers
+            .retain(|_, (_, t)| now.duration_since(*t) < LINK_TTL);
         l.tickets
             .retain(|_, (_, t)| now.duration_since(*t) < LINK_TTL);
         l.engines
             .retain(|_, (_, t)| now.duration_since(*t) < LINK_TTL);
-        // full: a new PC or EndpointId is not kept (it plays as a PC without vslink); known ones stay served
-        let adds = |has: bool, len: usize, text: Option<&str>| {
-            !has && len >= MAX_LINKS && text.is_some_and(|t| !t.is_empty())
-        };
-        if adds(l.capable.contains_key(&ip), l.capable.len(), Some("ip"))
-            || adds(l.tickets.contains_key(&id), l.tickets.len(), ticket)
-            || adds(l.engines.contains_key(&id), l.engines.len(), dmath)
+        // full: a new PC or EndpointId is not kept (it plays as a PC without vslink); known ones stay served, room
+        // and engine included
+        if !l.capable.contains_key(&ip) && l.capable.len() >= MAX_LINKS
+            || !l.peers.contains_key(&id)
+                && (l.peers.len() >= MAX_LINKS
+                    || l.peers.values().filter(|(p, _)| *p == ip).count() >= MAX_LINKS_PER_PEER)
         {
-            return false;
+            return None;
         }
         l.capable.insert(ip, now);
+        l.peers.insert(id, (ip, now));
         // vslink registers a seat's token once per run: its hellos keep the registration (room, engine) alive
-        for (_, at) in l.ids.values_mut().filter(|(r, _)| *r == id) {
+        for (_, at, _) in l.ids.values_mut().filter(|(r, ..)| *r == id) {
             *at = now;
         }
         match dmath.filter(|d| !d.is_empty()) {
@@ -320,18 +328,18 @@ impl Matcher {
         };
         let Some(t) = ticket.filter(|t| !t.is_empty()) else {
             l.tickets.remove(&id);
-            return false;
+            return Some(false);
         };
         l.tickets.insert(id, (t.to_owned(), now));
         let Some(room) = l.rooms.get(t) else {
-            return false;
+            return Some(false);
         };
         let mine = l.engines.get(&id).map(|(d, _)| d);
-        l.tickets.iter().any(|(other, (ot, _))| {
+        Some(l.tickets.iter().any(|(other, (ot, _))| {
             *other != id
                 && l.rooms.get(ot) == Some(room)
                 && l.engines.get(other).map(|(d, _)| d) != mine
-        })
+        }))
     }
 
     /// The desk: `ticket` sits in the room `room` now (`None`: the ticket is gone). The two PCs holding one room's
@@ -351,15 +359,19 @@ impl Matcher {
         l.capable.contains_key(&ip)
     }
 
-    /// A 902: token (ip in memory order, port) -> EndpointId. First wins until the TTL; false on a collision, or a new
-    /// token while [`MAX_LINKS`] are kept.
-    pub fn register(&self, ip: u32, port: u16, id: [u8; 32], now: Instant) -> bool {
+    /// A 902 from `peer`: token (ip in memory order, port) -> EndpointId. First wins until the TTL; false on a
+    /// collision, or a new token while [`MAX_LINKS`] are kept or `peer` holds [`MAX_LINKS_PER_PEER`].
+    pub fn register(&self, peer: IpAddr, ip: u32, port: u16, id: [u8; 32], now: Instant) -> bool {
         let mut l = self.links();
-        l.ids.retain(|_, (_, t)| now.duration_since(*t) < LINK_TTL);
-        if !l.ids.contains_key(&(ip, port)) && l.ids.len() >= MAX_LINKS {
+        l.ids
+            .retain(|_, (_, t, _)| now.duration_since(*t) < LINK_TTL);
+        if !l.ids.contains_key(&(ip, port))
+            && (l.ids.len() >= MAX_LINKS
+                || l.ids.values().filter(|(.., p)| *p == peer).count() >= MAX_LINKS_PER_PEER)
+        {
             return false;
         }
-        l.ids.entry((ip, port)).or_insert((id, now)).0 == id
+        l.ids.entry((ip, port)).or_insert((id, now, peer)).0 == id
     }
 
     /// A 904: once the entry holding this token is paired, the opponent's token (ip, port) and EndpointId (zeros if
@@ -375,8 +387,9 @@ impl Matcher {
         token[..4].copy_from_slice(&p[16..20]);
         token[4..].copy_from_slice(&p[120..122]);
         let mut l = self.links();
-        l.ids.retain(|_, (_, t)| now.duration_since(*t) < LINK_TTL);
-        Some((token, l.ids.get(&key).map_or([0; 32], |(id, _)| *id)))
+        l.ids
+            .retain(|_, (_, t, _)| now.duration_since(*t) < LINK_TTL);
+        Some((token, l.ids.get(&key).map_or([0; 32], |(id, ..)| *id)))
     }
 
     /// A 243 from `peer`. Port 0 is CANCEL: the seat's entry goes. Otherwise the whole request replaces the seat's
@@ -711,25 +724,80 @@ mod tests {
         let ip = |n: u32| IpAddr::from(n.to_be_bytes());
         for n in 0..5000 {
             m.hello(ip(n), id(n), Some("t"), Some("d"), t);
-            m.register(n, 1, id(n), t);
+            m.register(ip(n), n, 1, id(n), t);
         }
         let sizes = |m: &Matcher| {
             let l = m.links();
             [
                 l.capable.len(),
                 l.ids.len(),
+                l.peers.len(),
                 l.tickets.len(),
                 l.engines.len(),
             ]
         };
-        assert_eq!(sizes(&m), [MAX_LINKS; 4]);
+        assert_eq!(sizes(&m), [MAX_LINKS; 5]);
         assert!(m.capable(ip(5), t) && !m.capable(ip(4999), t));
-        assert!(m.register(5, 1, id(5), t), "a known token");
-        assert!(!m.register(4999, 1, id(4999), t), "a new one while full");
+        assert!(m.register(ip(5), 5, 1, id(5), t), "a known token");
+        assert!(
+            !m.register(ip(4999), 4999, 1, id(4999), t),
+            "a new one while full"
+        );
         let later = t + LINK_TTL;
         m.hello(ip(6000), id(6000), None, None, later);
         assert!(m.capable(ip(6000), later), "expired places are free again");
-        assert!(m.register(6000, 1, id(6000), later));
+        assert!(m.register(ip(6000), 6000, 1, id(6000), later));
+    }
+
+    /// Fake EndpointIds from one address do not fill the links: a PC known before the flood still takes its room
+    /// ticket, and a new PC from another address is still kept.
+    #[test]
+    fn one_address_cannot_fill_the_links() {
+        let m = Matcher::default();
+        let t = Instant::now();
+        let id = |n: u32| {
+            let mut i = [0u8; 32];
+            i[..4].copy_from_slice(&n.to_le_bytes());
+            i
+        };
+        let (honest, flood) = (IpAddr::from([10, 0, 0, 1]), IpAddr::from([10, 9, 9, 9]));
+        m.hello(honest, id(1), None, None, t);
+        for n in 100..5000 {
+            m.hello(flood, id(n), Some("fake"), Some("d"), t);
+        }
+        m.room_ticket("tk", Some(1));
+        m.hello(honest, id(1), Some("tk"), None, t);
+        m.hello(IpAddr::from([10, 0, 0, 2]), id(2), Some("tk"), Some("d"), t);
+        let l = m.links();
+        assert!(
+            l.tickets.contains_key(&id(1)),
+            "the known PC joined its room"
+        );
+        assert!(
+            l.tickets.contains_key(&id(2)) && l.engines.contains_key(&id(2)),
+            "a new PC is kept"
+        );
+        assert_eq!(
+            l.peers.values().filter(|(p, _)| *p == flood).count(),
+            MAX_LINKS_PER_PEER
+        );
+        drop(l);
+        for n in 0..5000 {
+            m.register(flood, n, 1, id(n), t);
+        }
+        assert!(
+            m.register(honest, 9999, 1, id(1), t),
+            "a token from another address"
+        );
+        // ever new addresses fill the ids: a known one is still served, a new one hears status 0 (refused)
+        for n in 10_000u32..12_000 {
+            m.hello(IpAddr::from(n.to_be_bytes()), id(n), None, None, t);
+        }
+        assert!(m.hello(honest, id(1), Some("tk"), None, t).is_some());
+        assert_eq!(
+            m.hello(IpAddr::from([10, 0, 0, 3]), id(3), None, None, t),
+            None
+        );
     }
 
     /// A flood from ever new (spoofed) sources keeps no more than MAX_SOURCES probers, no rate entry for a source
@@ -999,11 +1067,14 @@ mod tests {
         assert!(m.capable(ip, t) && !m.capable([1, 2, 3, 5].into(), t));
         assert!(!m.capable(ip, t + LINK_TTL));
         let tok = u32::from_le_bytes([127, 1, 2, 3]);
-        assert!(m.register(tok, 20001, [7; 32], t));
-        assert!(m.register(tok, 20001, [7; 32], t), "same id again is fine");
-        assert!(!m.register(tok, 20001, [8; 32], t), "first wins");
+        assert!(m.register(ip, tok, 20001, [7; 32], t));
         assert!(
-            m.register(tok, 20001, [8; 32], t + LINK_TTL),
+            m.register(ip, tok, 20001, [7; 32], t),
+            "same id again is fine"
+        );
+        assert!(!m.register(ip, tok, 20001, [8; 32], t), "first wins");
+        assert!(
+            m.register(ip, tok, 20001, [8; 32], t + LINK_TTL),
             "expired token is free"
         );
     }
@@ -1014,7 +1085,8 @@ mod tests {
         let t = Instant::now();
         let (ta, tb) = ([127, 1, 1, 1], [127, 2, 2, 2]);
         let (ka, kb) = (u32::from_le_bytes(ta), u32::from_le_bytes(tb));
-        assert!(m.register(ka, 20001, [0xAA; 32], t));
+        let peer = IpAddr::from([10, 0, 0, 1]);
+        assert!(m.register(peer, ka, 20001, [0xAA; 32], t));
         assert!(enter(&m, &entry(1, 7, ta, 20001, 111, 5), t));
         assert_eq!(m.lookup(ka, 20001, t), None, "unpaired");
         assert!(enter(&m, &entry(2, 7, tb, 20002, 222, 6), t));
@@ -1026,7 +1098,7 @@ mod tests {
             (tok[..4].to_vec(), u16_at(&tok, 4), id),
             (tb.to_vec(), 20002, [0; 32])
         );
-        assert!(m.register(kb, 20002, [0xBB; 32], t));
+        assert!(m.register(peer, kb, 20002, [0xBB; 32], t));
         assert_eq!(m.lookup(ka, 20001, t).unwrap().1, [0xBB; 32]);
         let (tok, id) = m.lookup(kb, 20002, t).unwrap();
         assert_eq!(
@@ -1055,7 +1127,13 @@ mod tests {
         let ip = [127, n, n, n];
         let port = 20000 + u16::from(n);
         m.hello(IpAddr::from([10, 0, 0, n]), [n; 32], ticket, dmath, t);
-        assert!(m.register(u32::from_le_bytes(ip), port, [n; 32], t));
+        assert!(m.register(
+            IpAddr::from([10, 0, 0, n]),
+            u32::from_le_bytes(ip),
+            port,
+            [n; 32],
+            t
+        ));
         let e = entry(u32::from(n), round, ip, port, 100 + u32::from(n), 5);
         assert!(enter(m, &e, t));
         e
@@ -1141,8 +1219,10 @@ mod tests {
         let t = Instant::now();
         m.room_ticket("ta1", Some(1));
         m.room_ticket("ta2", Some(1));
-        let hello =
-            |n: u8, ticket, dmath| m.hello(IpAddr::from([10, 0, 0, n]), [n; 32], ticket, dmath, t);
+        let hello = |n: u8, ticket, dmath| {
+            m.hello(IpAddr::from([10, 0, 0, n]), [n; 32], ticket, dmath, t)
+                .unwrap()
+        };
         // a room: the second hello learns the engines differ, and the two never pair
         pc_dmath(&m, t, 1, Some("ta1"), Some("00ff00ff00ff00ff"), 7);
         assert!(
@@ -1206,14 +1286,17 @@ mod tests {
         pc_dmath(&m, t, 1, Some("ta1"), None, 7);
         // the old hello is told nothing new; the new one hears the clash and neither pairs
         let ip = IpAddr::from([10, 0, 0, 2]);
-        assert!(m.hello(
-            ip,
-            [2; 32],
-            Some("ta2"),
-            Some(crate::online::seat::NO_DMATH),
-            t
-        ));
-        assert!(m.register(u32::from_le_bytes([127, 2, 2, 2]), 20002, [2; 32], t));
+        assert_eq!(
+            m.hello(
+                ip,
+                [2; 32],
+                Some("ta2"),
+                Some(crate::online::seat::NO_DMATH),
+                t
+            ),
+            Some(true)
+        );
+        assert!(m.register(ip, u32::from_le_bytes([127, 2, 2, 2]), 20002, [2; 32], t));
         assert!(enter(&m, &entry(2, 7, [127, 2, 2, 2], 20002, 102, 5), t));
         assert_eq!((partner(&m, t, 2), partner(&m, t, 1)), (None, None));
     }
