@@ -77,13 +77,14 @@ pub fn file_log(file: Option<PathBuf>) -> Log {
 }
 
 fn capped_log(file: Option<PathBuf>, cap: u64) -> Log {
-    let one = Mutex::new(());
+    // one for every log of the process: `all --lan` opens two on seat_broker.txt, and two turning one file over at
+    // once would move a 1-line file over the full `.1`
+    static ONE: Mutex<()> = Mutex::new(());
     Arc::new(move |msg| {
         let line = format!("{} {msg}", stamp(now(), false));
         let _ = writeln!(std::io::stdout(), "{line}");
         let Some(p) = &file else { return };
-        // one writer at a time: two threads must not both turn the file over
-        let _one = one.lock().unwrap_or_else(PoisonError::into_inner);
+        let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
         if std::fs::metadata(p).is_ok_and(|m| m.len() >= cap) {
             let mut old = p.clone().into_os_string();
             old.push(".1");
@@ -196,6 +197,34 @@ mod tests {
         assert!(size("gmsvr.txt") < 1100 && size("gmsvr.txt.1") < 1100);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         assert!(std::fs::read_to_string(&p).unwrap().contains("seq 1999 "));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two logs on one file (`all --lan`'s seat_broker.txt) from four threads: each turnover moves a full file to `.1`,
+    /// never a short one over it.
+    #[test]
+    fn two_logs_on_one_file_turn_it_over_once() {
+        let dir = std::env::temp_dir().join(format!("forza_log_two_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("seat_broker.txt");
+        let (a, b) = (
+            capped_log(Some(p.clone()), 1000),
+            capped_log(Some(p.clone()), 1000),
+        );
+        let old = dir.join("seat_broker.txt.1");
+        std::thread::scope(|s| {
+            for log in [&a, &b, &a, &b] {
+                s.spawn(|| {
+                    for i in 0..3000 {
+                        log(&format!("seat {i}"));
+                        if let Ok(m) = std::fs::metadata(&old) {
+                            assert!(m.len() >= 1000, "a short .1: {} bytes", m.len());
+                        }
+                    }
+                });
+            }
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
