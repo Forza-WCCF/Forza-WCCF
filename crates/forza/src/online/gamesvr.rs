@@ -666,9 +666,11 @@ const BLOCK_VERSIONS: [usize; 3] = [0, 20736, 21538];
 /// Whether a 309 (at least [`BEST_ELEVEN_LEN`] bytes) looks like a current save the client can load: the block's
 /// version fields and a NUL-ended shop name. Err names the first field wrong.
 fn best_eleven_ok(req: &[u8]) -> Result<(), String> {
-    let Some(block) = req.get(8..8 + BLOCK) else {
+    // a stored row is read back here too, and the answer slices up to its last byte
+    if req.len() < BEST_ELEVEN_LEN {
         return Err(format!("{} bytes, want {BEST_ELEVEN_LEN}", req.len()));
-    };
+    }
+    let block = &req[8..8 + BLOCK];
     if let Some(bit) = BLOCK_VERSIONS
         .into_iter()
         .find(|&b| get_bits(block, b, 32) != 12)

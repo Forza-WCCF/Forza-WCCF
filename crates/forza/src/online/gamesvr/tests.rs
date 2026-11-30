@@ -2043,6 +2043,25 @@ fn best_eleven_keeps_one_checked_row() {
     assert_eq!((u32_at(&body, 4), &body[152..160]), (1, &[0u8; 8][..]));
 }
 
+/// A stored row shorter than a 309 (a hand-edited or foreign store) is skipped: 311 answers the CPU team, no panic.
+#[test]
+fn a_short_stored_best_eleven_is_skipped() {
+    for len in [3100, 3300] {
+        let store = Mutex::new(Store::open(Path::new(":memory:")).unwrap());
+        store
+            .lock()
+            .unwrap()
+            .0
+            .execute(
+                "INSERT INTO requests VALUES (0, 0, 309, ?1, 1)",
+                [&upload_309(1)[..len]],
+            )
+            .unwrap();
+        let (b, why) = ask_store(&store, 311, &SLOT);
+        assert_eq!((u32_at(&b, 4), why), (1, None), "{len} bytes");
+    }
+}
+
 #[test]
 fn best_eleven_309_comes_back_as_312() {
     let store = Mutex::new(Store::open(Path::new(":memory:")).unwrap());
