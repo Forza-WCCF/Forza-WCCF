@@ -4,10 +4,11 @@
 #   start  - supervisor first, then the two services (they read control's log, which the supervisor names)
 #   stop   - the services, then the supervisor
 #   status - supervisor status, the services' pids, the listening ports
-# FORZA_HOME (default /srv/forza-wccf) holds 1011/ (the supervisor tree, crates/linux-host/README.md) and relay/
-# (forza-server, projector_relay.py, data/). Run as the service user (wccf-1011.service does).
+# FORZA_HOME (default: this script's folder, /srv/forza-wccf in docs/SELF-HOSTING.md) holds 1011/ (the supervisor
+# tree, crates/linux-host/README.md) and relay/ (forza-server, projector_relay.py, data/). Run as the service user
+# (wccf-1011.service does).
 set -euo pipefail
-H="${FORZA_HOME:-/srv/forza-wccf}"
+H="${FORZA_HOME:-$(cd "$(dirname "$0")" && pwd)}"
 D="$H/relay"
 S="$H/1011"
 SUP="$S/target/release/wccf-linux-server"
