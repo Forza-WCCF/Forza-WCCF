@@ -149,7 +149,7 @@ impl Links {
     }
 }
 
-/// The lines the 2010-11 client draws for a link (its draw compares, `docs/research/LINKS-2010-11.md` §3.3): none up
+/// The lines the 2010-11 client draws for a link (its draw compares, `docs/research/LINKS-2010-11.md` §4): none up
 /// to 150, a thin white line 151-200, a thick white line 201-254, the golden link at 255.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
