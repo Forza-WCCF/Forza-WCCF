@@ -2121,6 +2121,8 @@ pub fn spawn_opts(
         let mut payload: Vec<u8> = Vec::new();
         // frames in the current second (since .0): past MAX_RATE the link waits the second out
         let mut rate = (Instant::now(), 0u32);
+        // bytes dropped looking for a magic: a real control never sends a frame's worth
+        let mut dropped = 0;
         loop {
             match fill(&mut conn, &mut head[have..], &flag, idle) {
                 Ok(true) => {}
@@ -2138,7 +2140,14 @@ pub fn spawn_opts(
                         head[i..i + n] == MAGIC[..n]
                     })
                     .unwrap_or(40);
-                log(&format!("resync: dropped {skip} bytes"));
+                if dropped == 0 {
+                    log(&format!("resync: dropped {skip} bytes"));
+                }
+                dropped += skip;
+                if dropped > MAX_FRAME {
+                    log(&format!("{peer}: {dropped} bytes without a frame, closing"));
+                    return;
+                }
                 head.copy_within(skip.., 0);
                 have = 40 - skip;
                 continue;

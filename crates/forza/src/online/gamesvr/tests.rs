@@ -2251,3 +2251,32 @@ fn an_idle_link_is_closed() {
     std::thread::sleep(Duration::from_millis(300));
     echoes(&mut link(), 1);
 }
+
+/// A link that sends only bytes without the magic is closed after a frame's worth of them, with one resync line.
+#[test]
+fn a_link_of_garbage_is_closed() {
+    let said: Arc<Mutex<Vec<String>>> = Arc::default();
+    let log: Log = {
+        let said = said.clone();
+        Arc::new(move |l: &str| said.lock().unwrap().push(l.to_owned()))
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let o = Options {
+        dump: false,
+        ..Options::default()
+    };
+    let _svc = spawn_opts(l, dir.path().into(), log, o).unwrap();
+    let mut c = std::net::TcpStream::connect(addr).unwrap();
+    let _ = c.write_all(&vec![0u8; 2 * MAX_FRAME]);
+    let lines = |what: &str| {
+        let s = said.lock().unwrap();
+        s.iter().filter(|l| l.contains(what)).count()
+    };
+    let t = Instant::now();
+    while lines("closing") == 0 && t.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!((lines("closing"), lines("resync")), (1, 1));
+}
