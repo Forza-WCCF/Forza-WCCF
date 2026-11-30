@@ -1037,6 +1037,11 @@ setup.err_file: {en: "could not use %{path} (%{error})", it: "impossibile usare 
 setup.err_io: {en: "could not use a file (%{error})", it: "impossibile usare un file (%{error})", ja: "ファイルを使えませんでした（%{error}）"}
 setup.err_not_whole: {en: "%{path} was not written whole - check the drive and try again", it: "%{path} non è stato scritto per intero - controlla l'unità e riprova", ja: "%{path} を最後まで書き込めませんでした。ドライブを確認して、もう一度お試しください"}
 setup.err_missing: {en: "Forza-WCCF is missing %{path} (%{what})", it: "a Forza-WCCF manca %{path} (%{what})", ja: "Forza-WCCF の %{path} がありません（%{what}）"}
+setup.missing_net_guard: {en: "the network guard", it: "la protezione di rete", ja: "ネットワークガード"}
+setup.missing_dmath: {en: "the match engine's deterministic math", it: "il calcolo deterministico del motore delle partite", ja: "試合エンジンの決定論的演算"}
+setup.missing_winmm: {en: "Windows' 32-bit winmm.dll", it: "winmm.dll a 32 bit di Windows", ja: "Windows の 32 ビット版 winmm.dll"}
+setup.missing_stand_in: {en: "the cabinet stand-in", it: "il sostituto del cabinato", ja: "筐体の代替プログラム"}
+setup.missing_helper: {en: "the card-table helper", it: "il programma del tavolo delle carte", ja: "カードテーブルの補助プログラム"}
 setup.err_not_original: {en: "%{path} is not the original WCCF %{edition} program %{exe} (SHA-256 %{got}, expected %{pinned}). Choose the decrypted %{edition} game folder.", it: "%{path} non è il programma originale %{exe} di WCCF %{edition} (SHA-256 %{got}, atteso %{pinned}). Scegli la cartella di gioco %{edition} decifrata.", ja: "%{path} は WCCF %{edition} の元の %{exe} ではありません（SHA-256 %{got}、正しくは %{pinned}）。復号済みの %{edition} ゲームフォルダーを選んでください。"}
 setup.err_link: {en: "could not make the folder link %{path}", it: "impossibile creare il collegamento alla cartella %{path}", ja: "フォルダーのリンク %{path} を作れませんでした"}
 setup.err_seat_not_ours: {en: "%{path} exists and was not made by setup; move it away first", it: "%{path} esiste e non è stato creato dalla configurazione; spostalo altrove prima", ja: "%{path} はセットアップが作ったものではありません。先に別の場所へ移動してください"}

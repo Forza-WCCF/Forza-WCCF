@@ -93,13 +93,13 @@ pub fn replace(path: &Path, data: &[u8]) -> Result<()> {
     fs::rename(&tmp, path).at(path)
 }
 
-/// Copies a file the kit or Windows provides; a missing one is named for the player.
-pub fn copy_in(src: &Path, dst: &Path, what: &str) -> Result<()> {
+/// Copies a file the kit or Windows provides; a missing one is named for the player by `what`, a `ui.yml` key.
+pub fn copy_in(src: &Path, dst: &Path, what: &'static str) -> Result<()> {
     if !src.is_file() {
         return Err(Error(
             Line::key("setup.err_missing")
                 .arg("path", src.display())
-                .arg("what", what),
+                .part("what", Line::key(what)),
         ));
     }
     fs::copy(src, dst).at(dst)?;

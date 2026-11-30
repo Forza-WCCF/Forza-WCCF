@@ -295,9 +295,9 @@ pub const VERSION: u32 = 3;
 const VERSION_KEY: &str = "setup-version";
 /// The kit's DLLs setup copies into the game folder (seat 1 links to them), each recorded in setup-hashes.json.
 const KIT_DLLS: [(&str, &str); 3] = [
-    ("wccfnet.dll", "the network guard"),
-    ("ICMP.DLL", "the network guard"),
-    ("dmath.dll", "the match engine's deterministic math"),
+    ("wccfnet.dll", "setup.missing_net_guard"),
+    ("ICMP.DLL", "setup.missing_net_guard"),
+    ("dmath.dll", "setup.missing_dmath"),
 ];
 
 /// Why the runtime of `game` needs setup again for the kit in `kit`: an older setup made it (no or a lower
@@ -398,12 +398,12 @@ pub fn setup_game(kit: &Path, game: &Path, spec: &Spec) -> Result<Report> {
     copy_in(
         &spec.winmm,
         &game.join("winmm_orig.dll"),
-        "Windows' 32-bit winmm.dll",
+        "setup.missing_winmm",
     )?;
     copy_in(
         &bin.join("winmm.dll"),
         &game.join("winmm.dll"),
-        "the cabinet stand-in",
+        "setup.missing_stand_in",
     )?;
     // winmm.dll answers control's start of logowin.exe itself (2026-10-29), so the original stays; a kit before that put
     // a stand-in there and kept the original under the backup name: the original goes back
@@ -476,7 +476,7 @@ pub fn setup_game(kit: &Path, game: &Path, spec: &Spec) -> Result<Report> {
     }
     let helper = seat.join(FPR_EMU);
     make_dir(helper.parent().unwrap_or(&helper))?;
-    copy_in(&bin.join("FPR_Emu.exe"), &helper, "the card-table helper")?;
+    copy_in(&bin.join("FPR_Emu.exe"), &helper, "setup.missing_helper")?;
     report
         .0
         .push((VERSION_KEY.into(), Hash::One(VERSION.to_string())));
