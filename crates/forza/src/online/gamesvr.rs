@@ -793,6 +793,7 @@ CREATE TABLE IF NOT EXISTS purchases (
     at      INTEGER NOT NULL,
     payload BLOB    NOT NULL
 );
+CREATE INDEX IF NOT EXISTS purchases_aime ON purchases (aime_id);
 -- an arcade guest's club imported for the session (online::club): its Aime id, the token that owns it, its seat
 CREATE TABLE IF NOT EXISTS guests (
     aime_id INTEGER PRIMARY KEY,
@@ -948,6 +949,10 @@ impl Store {
         // WAL: a commit appends to gamesvr.db-wal; NORMAL syncs at checkpoints, so a power cut can lose the last
         // commits but never corrupts the store
         db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        // a write past 1 GiB fails (errCode 1) instead of filling the disk: ever new Aime ids are not bounded per card.
+        // shortcut: a full store refuses every write; a per-address limit on new Aime ids would keep it open
+        let page: i64 = db.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+        db.execute_batch(&format!("PRAGMA max_page_count = {};", (1 << 30) / page))?;
         // the arcade host's desk writes guests' clubs from another process: take the write lock at BEGIN, so a
         // read-then-write transaction waits for the other (busy timeout) instead of failing on a stale snapshot
         db.set_transaction_behavior(TransactionBehavior::Immediate);
