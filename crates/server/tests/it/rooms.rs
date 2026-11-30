@@ -270,14 +270,15 @@ fn room_json_holds_no_address_ticket_or_card() {
 fn pc(m: &Matcher, n: u8, ticket: Option<&str>) {
     let t = Instant::now();
     let (ip, port) = ([127, n, n, n], 20000 + u16::from(n));
-    m.hello(IpAddr::from([10, 0, 0, n]), [n; 32], ticket, None, t);
-    assert!(m.register(u32::from_le_bytes(ip), port, [n; 32], t));
+    let peer = IpAddr::from([10, 0, 0, n]);
+    m.hello(peer, [n; 32], ticket, None, t);
+    assert!(m.register(peer, u32::from_le_bytes(ip), port, [n; 32], t));
     let mut e = vec![0u8; ENTRY_LEN];
     e[0..4].copy_from_slice(&u32::from(n).to_le_bytes());
     e[8..12].copy_from_slice(&ip);
     e[12..14].copy_from_slice(&port.to_le_bytes());
     e[44..48].copy_from_slice(&(100 + u32::from(n)).to_le_bytes());
-    assert!(m.enter(&e, t));
+    assert!(m.enter(&e, IpAddr::from([10, 0, 0, n]), t));
 }
 
 fn partner(m: &Matcher, n: u8) -> Option<u32> {
