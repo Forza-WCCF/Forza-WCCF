@@ -109,3 +109,31 @@ fn language_codes() {
     assert_eq!(Lang::from_code("Ja"), Some(Lang::Ja));
     assert_eq!(Lang::from_code("xx"), None);
 }
+
+/// A file setup misses is named in the player's language: the Italian and Japanese lines carry no English phrase.
+#[test]
+fn a_missing_setup_file_is_named_in_the_players_language() {
+    use forza_ui::{Lang, line, text};
+    let yml = std::fs::read_to_string("locales/ui.yml").unwrap();
+    let whats: Vec<&'static str> = yml
+        .lines()
+        .filter_map(|l| l.split_once(": {"))
+        .map(|(k, _)| k)
+        .filter(|k| k.starts_with("setup.missing_"))
+        .map(|k| &*String::leak(k.to_string()))
+        .collect();
+    assert_eq!(whats.len(), 5, "{whats:?}");
+    let top = tempfile::tempdir().unwrap();
+    for what in whats {
+        let err = forza::setup::copy_in(&top.path().join("gone.dll"), &top.path().join("x"), what)
+            .unwrap_err();
+        let en = text(Lang::En, what, &[]);
+        for lang in [Lang::It, Lang::Ja] {
+            let said = line(lang, &err.0);
+            assert!(
+                said.contains(&text(lang, what, &[])) && !said.contains(&en),
+                "{said}"
+            );
+        }
+    }
+}
