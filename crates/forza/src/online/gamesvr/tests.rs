@@ -2280,3 +2280,20 @@ fn a_link_of_garbage_is_closed() {
     }
     assert_eq!((lines("closing"), lines("resync")), (1, 1));
 }
+
+/// The store stops growing at 1 GiB (ever new Aime ids cannot fill the disk) and finds an Aime id's purchases by an
+/// index, not a scan under the store lock.
+#[test]
+fn the_store_is_capped_and_indexed() {
+    let st = Store::open(Path::new(":memory:")).unwrap();
+    let q = |sql: &str| -> i64 { st.0.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(q("PRAGMA max_page_count") * q("PRAGMA page_size"), 1 << 30);
+    let plan: String =
+        st.0.query_row(
+            "EXPLAIN QUERY PLAN SELECT count(*) FROM purchases WHERE aime_id = 1",
+            [],
+            |r| r.get(3),
+        )
+        .unwrap();
+    assert!(plan.contains("INDEX"), "{plan}");
+}
