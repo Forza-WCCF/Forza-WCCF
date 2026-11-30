@@ -237,7 +237,7 @@ a copy with that import's name table (OriginalFirstThunk) zeroed it fails `wccfk
 
 Before the first start, check the services alone (no game, loopback ports):
 
-    python3 deploy/linux/smoke.py $H/relay/forza-server $H/relay/projector_relay.py      # 5 of 5 passed
+    python3 deploy/linux/smoke.py $H/relay/forza-server $H/relay/projector_relay.py      # 6 of 6 passed
 
 Then (root):
 
@@ -327,6 +327,12 @@ the user name and the PC's name are replaced. Older Launchers that still try to 
 3. 2017-18: `systemctl restart forza-1718`. 2010-11: `systemctl restart wccf-1011`; after a new `winmm.dll` or
    `win32-helper.exe`, write `evidence/runtime.sha256` again first.
 4. Check as at the first start (`status`, `lobby_check.py`). To go back, move `NAME.prev` back and restart.
+
+For the 2010-11 server's own programs (`forza-server`, `wccf-1011.sh`, `projector_relay.py`), `deploy/linux/swap-1011.sh`
+does these steps in one go: copy those files, `forza-server.sha256` and `COMMIT` from one build, and the script's
+helpers (its header lists them) into one folder, then `sudo FORZA_HOME=/srv/forza-wccf sh swap-1011.sh dry-run`, then
+`apply` (it refuses while a 2010-11 PC is connected or seated, keeps the old files, stops and starts `wccf-1011`,
+checks the ports and the LOBBY) and, if a check fails, `rollback`.
 
 ## 14. Troubleshooting
 
