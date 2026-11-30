@@ -1,8 +1,12 @@
 //! The match relay (`relay.py`, and 2017-18's `_relay.py`): passes each cabinet's game packets to the other seat over
 //! UDP, so every player only talks to the server. Packets (binary, magic `WRL1`):
 //! `R seat` (I am seat n), `D to from payload` (a game packet), `P token` (a ping, answered `Q token`); the relay
-//! sends `F from ip(4) payload`. A seat not heard from for `forget` is forgotten. A live seat belongs to the address
-//! that holds it (2010-11, A6): a claim from another address is rejected until the owner is quiet for `forget`.
+//! sends `F from ip(4) payload`. A seat not heard from for `forget` is forgotten. A live seat belongs to the IP that
+//! holds it (2010-11, A6): a claim from another IP is rejected until the owner is quiet for `forget`. The same IP on a
+//! new port takes the seat at once (a router can give the game a new port at kick-off; refused, both games fell back to
+//! a CPU match) when it sends game data. Once data has picked a socket, a hello (`R`) from another port neither moves
+//! nor refreshes that live route, however long the data pauses: old sockets keep sending hellos, and must not pull
+//! the match off the socket that plays.
 //! 2017-18's relay has no such rule. In 2017-18 the relay also runs the desync watch (`desync.rs`) on what passes: it
 //! only reads and logs.
 //!
@@ -54,26 +58,69 @@ impl RelayConfig {
 struct Relay {
     cfg: RelayConfig,
     log: Log,
-    seats: BTreeMap<u8, (SocketAddr, Instant)>,
+    /// seat -> (address, last heard, last game data from that address)
+    seats: BTreeMap<u8, (SocketAddr, Instant, Option<Instant>)>,
     rejects: BTreeMap<u8, u32>,
+    /// hellos from another port of a seat's IP, left alone because data picked the seat's socket
+    ignored: BTreeMap<u8, u32>,
+    /// seat moves to a new address, for the log's limit
+    moves: BTreeMap<u8, u32>,
 }
 
 impl Relay {
-    /// Records `addr` as the owner of `seat` unless a different address holds it and was heard within `forget`.
-    fn claim(&mut self, seat: u8, addr: SocketAddr, now: Instant) -> bool {
+    /// Records `addr` as where `seat` is (`data`: a game packet, not a hello). False when another IP holds the seat
+    /// and was heard within `forget` (2010-11 only).
+    fn claim(&mut self, seat: u8, addr: SocketAddr, now: Instant, data: bool) -> bool {
         let known = self.seats.get(&seat).copied();
         if self.cfg.edition == Edition::E1011
-            && let Some((a, t)) = known
-            && a != addr
+            && let Some((a, t, d)) = known
             && now - t <= self.cfg.forget
         {
-            *self.rejects.entry(seat).or_default() += 1;
-            return false;
+            let refused = if a.ip() != addr.ip() {
+                Some((&mut self.rejects, "rejected"))
+            } else if a != addr && !data && d.is_some_and(|d| now - d <= self.cfg.forget) {
+                Some((&mut self.ignored, "ignored"))
+            } else {
+                None
+            };
+            if let Some((counts, what)) = refused {
+                let n = counts.entry(seat).or_default();
+                *n += 1;
+                if *n == 1 {
+                    (self.log)(&format!(
+                        "seat {seat}: {what} {} from {}:{}; the seat is at {}:{}, heard {:.3} s ago",
+                        if data { "data" } else { "hello" },
+                        addr.ip(),
+                        addr.port(),
+                        a.ip(),
+                        a.port(),
+                        (now - t).as_secs_f64()
+                    ));
+                }
+                // an ignored hello is the same PC's old socket: the route and its lifetime stay as they are
+                return what == "ignored";
+            }
         }
-        if known.is_none_or(|(a, _)| a != addr) {
-            (self.log)(&format!("seat {seat} is at {}:{}", addr.ip(), addr.port()));
+        if known.is_none_or(|(a, ..)| a != addr) {
+            let n = self.moves.entry(seat).or_default();
+            *n += 1;
+            // two sockets taking turns on a seat log a few lines per report, not one per packet
+            match *n {
+                ..=3 => (self.log)(&format!("seat {seat} is at {}:{}", addr.ip(), addr.port())),
+                4 => (self.log)(&format!(
+                    "seat {seat} keeps moving - its moves are not logged until the next report"
+                )),
+                _ => {}
+            }
         }
-        self.seats.insert(seat, (addr, now));
+        let last_data = if data {
+            Some(now)
+        } else {
+            known
+                .filter(|(a, t, _)| *a == addr && now - *t <= self.cfg.forget)
+                .and_then(|(.., d)| d)
+        };
+        self.seats.insert(seat, (addr, now, last_data));
         true
     }
 }
@@ -84,8 +131,11 @@ fn run(cfg: RelayConfig, log: Log, sock: UdpSocket, stop: Arc<AtomicBool>) {
         log,
         seats: BTreeMap::new(),
         rejects: BTreeMap::new(),
+        ignored: BTreeMap::new(),
+        moves: BTreeMap::new(),
     };
     let (mut counts, mut drops) = (BTreeMap::<(u8, u8), u32>::new(), BTreeMap::<u8, u32>::new());
+    let mut send_errors = BTreeMap::<u8, u32>::new();
     let mut next_report = Instant::now() + r.cfg.report;
     let mut watch = (r.cfg.edition == Edition::E1718).then(Watch::default);
     let (mut stall_until, mut stall_look) = (Instant::now(), Instant::now());
@@ -97,52 +147,46 @@ fn run(cfg: RelayConfig, log: Log, sock: UdpSocket, stop: Arc<AtomicBool>) {
             w.tick(now, &*r.log);
         }
         if now >= next_report {
-            if !(counts.is_empty() && drops.is_empty() && r.rejects.is_empty()) {
+            let parts = [
+                ("dropped (seat not known)", "->", &drops),
+                (
+                    "rejected (seat held by another address)",
+                    "seat ",
+                    &r.rejects,
+                ),
+                ("ignored hello from another port", "seat ", &r.ignored),
+                ("send errors", "->", &send_errors),
+            ];
+            if !counts.is_empty() || parts.iter().any(|(.., m)| !m.is_empty()) {
                 let passed = counts
                     .iter()
                     .map(|((a, b), n)| format!("{a}->{b} {n}"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                let dropped = drops
-                    .iter()
-                    .map(|(b, n)| format!("->{b} {n}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let rejected = r
-                    .rejects
-                    .iter()
-                    .map(|(b, n)| format!("seat {b} {n}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                (r.log)(&format!(
-                    "last 30 s: {}{}{}",
+                let mut line = format!(
+                    "last 30 s: {}",
                     if passed.is_empty() {
                         "nothing passed"
                     } else {
                         &passed
-                    },
-                    if drops.is_empty() {
-                        String::new()
-                    } else {
-                        format!("; dropped (seat not known): {dropped}")
-                    },
-                    if r.rejects.is_empty() {
-                        String::new()
-                    } else {
-                        format!("; rejected (seat held by another address): {rejected}")
                     }
-                ));
+                );
+                for (label, pre, m) in parts.iter().filter(|(.., m)| !m.is_empty()) {
+                    let list = m.iter().map(|(b, n)| format!("{pre}{b} {n}"));
+                    line += &format!("; {label}: {}", list.collect::<Vec<_>>().join(", "));
+                }
+                (r.log)(&line);
             }
-            (counts, drops, r.rejects) = Default::default();
+            (counts, drops, r.rejects, r.ignored, r.moves, send_errors) = Default::default();
             next_report = now + r.cfg.report;
             let quiet: Vec<u8> = r
                 .seats
                 .iter()
-                .filter(|(_, (_, t))| now - *t > r.cfg.forget)
+                .filter(|(_, (_, t, _))| now - *t > r.cfg.forget)
                 .map(|(s, _)| *s)
                 .collect();
             for seat in quiet {
-                let Some((a, _)) = r.seats.remove(&seat) else {
+                let Some((a, ..)) = r.seats.remove(&seat) else {
                     continue;
                 };
                 (r.log)(&format!(
@@ -184,7 +228,7 @@ fn run(cfg: RelayConfig, log: Log, sock: UdpSocket, stop: Arc<AtomicBool>) {
                 }
             }
             (b'R', &[seat, ..]) if (1..=8).contains(&seat) => {
-                r.claim(seat, addr, now);
+                r.claim(seat, addr, now, false);
             }
             (b'D', &[to, from, ref payload @ ..])
                 if (1..=8).contains(&to) && (1..=8).contains(&from) =>
@@ -192,11 +236,14 @@ fn run(cfg: RelayConfig, log: Log, sock: UdpSocket, stop: Arc<AtomicBool>) {
                 if now < stall_until {
                     continue; // the test stall
                 }
-                if !r.claim(from, addr, now) {
+                if !r.claim(from, addr, now, true) {
                     continue; // not this seat's owner: drop the packet
                 }
-                let target = r.seats.get(&to).filter(|(_, t)| now - *t <= r.cfg.forget);
-                let (Some((target, _)), SocketAddr::V4(src)) = (target, addr) else {
+                let target = r
+                    .seats
+                    .get(&to)
+                    .filter(|(_, t, _)| now - *t <= r.cfg.forget);
+                let (Some((target, ..)), SocketAddr::V4(src)) = (target, addr) else {
                     *drops.entry(to).or_default() += 1;
                     continue;
                 };
@@ -207,7 +254,14 @@ fn run(cfg: RelayConfig, log: Log, sock: UdpSocket, stop: Arc<AtomicBool>) {
                 .map(|f| sock.send_to(f, target));
                 match sent {
                     Some(Ok(_)) => *counts.entry((from, to)).or_default() += 1,
-                    _ => *drops.entry(to).or_default() += 1,
+                    Some(Err(e)) => {
+                        let n = send_errors.entry(to).or_default();
+                        *n += 1;
+                        if *n == 1 {
+                            (r.log)(&format!("{from}->{to}: send to {target} failed: {e}"));
+                        }
+                    }
+                    None => *drops.entry(to).or_default() += 1,
                 }
                 // after the send, so the watch never delays a packet
                 if let Some(w) = watch.as_mut() {
@@ -249,4 +303,126 @@ pub fn start(cfg: RelayConfig, log: Log) -> io::Result<Handle> {
         move || run(cfg, log, sock, stop)
     });
     Ok(Handle::new(addr, stop, false, vec![t], vec![]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn relay(edition: Edition) -> (Relay, Arc<Mutex<Vec<String>>>) {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        let r = Relay {
+            cfg: RelayConfig::new(edition),
+            log: Arc::new(move |m: &str| sink.lock().unwrap().push(m.to_string())),
+            seats: BTreeMap::new(),
+            rejects: BTreeMap::new(),
+            ignored: BTreeMap::new(),
+            moves: BTreeMap::new(),
+        };
+        (r, lines)
+    }
+
+    fn at(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    /// #467: a hello from one port, then the game data from a new port of the same IP (a router at kick-off). The
+    /// old relay refused it until `forget` ran out and both games fell back to a CPU match.
+    #[test]
+    fn the_same_ip_on_a_new_port_takes_its_seat_at_once() {
+        let (mut r, lines) = relay(Edition::E1011);
+        let t0 = Instant::now();
+        assert!(r.claim(2, at("10.0.0.1:7411"), t0, false));
+        let t1 = t0 + Duration::from_millis(400);
+        assert!(r.claim(2, at("10.0.0.1:17389"), t1, true));
+        assert_eq!(r.seats[&2].0, at("10.0.0.1:17389"));
+        assert!(r.rejects.is_empty());
+        let log = lines.lock().unwrap().join("\n");
+        assert!(log.contains("seat 2 is at 10.0.0.1:17389"), "{log}");
+        // a hello from the old port while the match plays leaves the seat on the port that plays
+        assert!(r.claim(2, at("10.0.0.1:7411"), t0 + Duration::from_secs(3), false));
+        assert_eq!(r.seats[&2].0, at("10.0.0.1:17389"));
+    }
+
+    /// kit b1eade3: old sockets kept sending hellos while the match socket's data paused for over 5 s; they must not
+    /// pull the route to themselves or keep it alive.
+    #[test]
+    fn an_old_socket_hello_never_moves_or_refreshes_the_route_data_picked() {
+        let (mut r, lines) = relay(Edition::E1011);
+        let (old, playing) = (at("10.0.0.1:7411"), at("10.0.0.1:17389"));
+        let t0 = Instant::now();
+        assert!(r.claim(2, old, t0, false));
+        assert!(r.claim(2, playing, t0, true));
+        for s in [6, 20, 29] {
+            assert!(r.claim(2, old, t0 + Duration::from_secs(s), false));
+        }
+        assert_eq!(r.seats[&2], (playing, t0, Some(t0)));
+        assert_eq!(r.ignored[&2], 3);
+        let log = lines.lock().unwrap().join("\n");
+        assert_eq!(log.matches("ignored hello").count(), 1, "{log}");
+        assert!(
+            log.contains("seat 2: ignored hello from 10.0.0.1:7411; the seat is at 10.0.0.1:17389"),
+            "{log}"
+        );
+        // the playing socket's data goes on; once the route expires, a hello may take the seat
+        assert!(r.claim(2, playing, t0 + Duration::from_secs(29), true));
+        assert_eq!(r.seats[&2].0, playing);
+        assert!(r.claim(2, old, t0 + Duration::from_secs(60), false));
+        assert_eq!(r.seats[&2].0, old);
+    }
+
+    /// Review of #470: a socket that played in one match and keeps saying hello must not hold the seat for ever.
+    #[test]
+    fn game_data_older_than_forget_no_longer_holds_the_route() {
+        let (mut r, _) = relay(Edition::E1011);
+        let (old, new) = (at("10.0.0.1:7411"), at("10.0.0.1:17389"));
+        let t0 = Instant::now();
+        assert!(r.claim(2, old, t0, true));
+        for s in [10, 20, 30, 40] {
+            assert!(r.claim(2, old, t0 + Duration::from_secs(s), false));
+        }
+        assert!(r.claim(2, new, t0 + Duration::from_secs(41), false));
+        assert_eq!(r.seats[&2].0, new);
+    }
+
+    #[test]
+    fn a_seat_that_keeps_moving_logs_a_few_lines_per_report() {
+        let (mut r, lines) = relay(Edition::E1011);
+        let t0 = Instant::now();
+        for i in 0..10 {
+            let port = if i % 2 == 0 { 7411 } else { 17389 };
+            let addr = SocketAddr::from(([10, 0, 0, 1], port));
+            assert!(r.claim(1, addr, t0 + Duration::from_millis(i), true));
+        }
+        let log = lines.lock().unwrap().join("\n");
+        assert_eq!(log.matches("seat 1 is at").count(), 3, "{log}");
+        assert_eq!(log.matches("seat 1 keeps moving").count(), 1, "{log}");
+    }
+
+    #[test]
+    fn another_ip_is_refused_within_forget_and_takes_the_seat_after() {
+        let (mut r, lines) = relay(Edition::E1011);
+        let t0 = Instant::now();
+        assert!(r.claim(3, at("10.0.0.1:7411"), t0, true));
+        let late = t0 + r.cfg.forget;
+        assert!(!r.claim(3, at("10.0.0.9:7411"), late, false));
+        assert!(!r.claim(3, at("10.0.0.9:7411"), late, true));
+        assert_eq!(r.seats[&3].0, at("10.0.0.1:7411"));
+        assert_eq!(r.rejects[&3], 2);
+        let log = lines.lock().unwrap().join("\n");
+        assert_eq!(log.matches("rejected").count(), 1, "{log}");
+        assert!(
+            log.contains("seat 3: rejected hello from 10.0.0.9:7411"),
+            "{log}"
+        );
+        assert!(r.claim(
+            3,
+            at("10.0.0.9:7411"),
+            late + Duration::from_millis(1),
+            false
+        ));
+        assert_eq!(r.seats[&3].0, at("10.0.0.9:7411"));
+    }
 }
