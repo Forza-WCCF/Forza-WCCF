@@ -716,6 +716,9 @@ impl Run<'_> {
                 .arg("edition", self.edition.name())
                 .arg("folder", self.game.display()),
         );
+        if let Some(k) = rules::start_note_key(&self.mode) {
+            self.tell("  ", &Text::key(k));
+        }
         if self.edition == Edition::E1718 {
             self.start_gamesvr(steps)?;
         } else if self.beside_server {
@@ -1460,7 +1463,7 @@ impl Run<'_> {
             Ok(trip) => {
                 self.visit.club = Some(trip.progress());
                 self.club = Some(trip);
-                self.tell("  ", &Text::key("launcher.club_in"));
+                self.tell("  ", &Text::key(rules::club_in_key(&self.mode)));
                 Ok(())
             }
             Err(why) => Err(Text::Raw(why)),
