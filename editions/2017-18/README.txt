@@ -59,6 +59,9 @@ ONLINE
      server only admits addresses on its allow list: ask its operator to add yours. In ARCADES, HOST ARCADE opens
      an arcade and shows its code; friends type it in Arcade code, or JOIN a listed arcade room. Arcade name, under
      HOST ARCADE, is the name others see in the list.
+  2. To play a friend, one of you uses HOST ARCADE and shares the code; the other types it in Arcade code and presses
+     JOIN. Then both pick VS mode > Friendly Match. The listed "Forza-WCCF" row plays from your own PC, not in a shared
+     arcade: Friendly Match there gives you the CPU.
   Lobby keys: Up/Down row, Enter JOIN, H HOST ARCADE, F5 refresh, Esc LEAVE.
   Gamepad: D-pad or left stick move, A = Enter, B = Esc, X = refresh, Y = HOST ARCADE.
   Under Server address:

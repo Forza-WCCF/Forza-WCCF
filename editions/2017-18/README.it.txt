@@ -63,6 +63,9 @@ ONLINE
      vostro. In SALE GIOCHI, APRI SALA apre una sala e ne mostra il codice; gli amici lo scrivono in Codice della sala,
      oppure scelgono una sala dell'elenco e premono ENTRA. Nome della sala, sotto APRI SALA, è il nome che gli altri
      vedono nell'elenco.
+  2. Per giocare con un amico, uno di voi usa APRI SALA e condivide il codice; l'altro lo scrive in Codice della sala e
+     preme ENTRA. Poi entrambi scegliete Modo VS > Amichevole. La riga "Forza-WCCF" dell'elenco gioca dal vostro PC, non
+     in una sala condivisa: lì l'Amichevole vi fa giocare contro la CPU.
   Tasti della lobby: Su/Giù riga, Invio ENTRA, H APRI SALA, F5 aggiorna, Esc ESCI.
   Gamepad: croce o stick sinistro per muoversi, A = Invio, B = Esc, X = aggiorna, Y = APRI SALA.
   Sotto Indirizzo del server:
