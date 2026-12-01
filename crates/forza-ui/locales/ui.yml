@@ -650,6 +650,8 @@ lobby.starting: {en: "Both ready: starting", it: "Entrambi pronti: si parte", ja
 lobby.empty: {en: "No arcades yet. Host one or type a server address.", it: "Nessuna sala. Aprine una o scrivi l'indirizzo di un server.", ja: "ゲームセンターなし。開くかサーバーアドレスを入力。"}
 lobby.empty_vs: {en: "No VS rooms yet. Host one or type a server address.", it: "Nessuna stanza VS. Aprine una o scrivi l'indirizzo di un server.", ja: "対戦ルームなし。開くかサーバーアドレスを入力。"}
 lobby.quick_none: {en: "No open arcade", it: "Nessuna sala aperta", ja: "空きのあるゲームセンターなし"}
+lobby.online_n: {en: "%{n} online", it: "%{n} online", ja: "%{n} 人"}
+lobby.own_row_hint: {en: "JOIN on this row plays from your own PC. Friendly Match pairs only players in one arcade: to play a friend, one of you uses HOST ARCADE and shares the code.", it: "Con ENTRA su questa riga giochi dal tuo PC. L'Amichevole abbina solo i giocatori della stessa sala: per sfidare un amico, uno di voi usa APRI SALA e condivide il codice.", ja: "この行で「参加」すると、自分のPCからプレイします。「店内対戦」は同じゲームセンターのプレイヤー同士だけが対戦します。友達と対戦するには、どちらかがゲームセンターを開いてコードを伝えてください。"}
 lobby.offline: {en: "Server not answering. Try again later.", it: "Il server non risponde. Riprova più tardi.", ja: "サーバーが応答しません。後でもう一度お試しください。"}
 lobby.retry: {en: "RETRY", it: "RIPROVA", ja: "再試行"}
 lobby.why_offline: {en: "Server offline", it: "Server offline", ja: "サーバーに接続できません"}

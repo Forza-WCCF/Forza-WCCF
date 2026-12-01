@@ -492,10 +492,13 @@ pub enum Scenario {
     LanNone,
     /// HOST LAN ARCADE: this PC's addresses.
     LanHost,
+    /// 2017-18 online: the server's own arcade picked (players online, the line on how friends meet), a listed room
+    /// under it.
+    OwnRow,
 }
 
 impl Scenario {
-    pub const ALL: [Scenario; 18] = [
+    pub const ALL: [Scenario; 19] = [
         Scenario::List,
         Scenario::Empty,
         Scenario::Full,
@@ -514,6 +517,7 @@ impl Scenario {
         Scenario::LanList,
         Scenario::LanNone,
         Scenario::LanHost,
+        Scenario::OwnRow,
     ];
 
     pub fn tag(self) -> &'static str {
@@ -536,6 +540,7 @@ impl Scenario {
             Scenario::LanList => "lan_list",
             Scenario::LanNone => "lan_none",
             Scenario::LanHost => "lan_host",
+            Scenario::OwnRow => "own_row",
         }
     }
 }
@@ -755,6 +760,16 @@ impl LobbyView {
                     _ => v.notice = Some(Notice::NoRoom),
                 }
             }
+            Scenario::OwnRow => {
+                (v.codes, v.arcade_rooms, v.arcades_view_only) = (true, true, true);
+                let name = forza::online::lobby::ARCADE_ROOM_NAME;
+                let mut room = row("p1", name, 3, 8, Some(31), None, Open, None);
+                room.room = true;
+                v.arcades = vec![
+                    row("ovh1", "Forza-WCCF", 2, 8, Some(24), None, Open, None),
+                    room,
+                ];
+            }
             Scenario::LanList | Scenario::LanNone | Scenario::LanHost => {
                 // no internet: the lobby does not answer, the LAN fold does the work
                 (v.codes, v.arcade_rooms, v.arcades_view_only) = (true, true, true);
@@ -795,6 +810,12 @@ impl LobbyView {
     /// Row `r` is shown but cannot be joined: a listed arcade room on 2017-18 while arcade rooms are off.
     pub fn view_only(&self, r: &Row) -> bool {
         self.view_only_now() && r.room && !self.arcade_rooms
+    }
+
+    /// Row `r` is a server's own 2017-18 arcade (no listed `room`): JOIN plays on this PC with VS through that server,
+    /// it seats no one (launcher online.rs `join`), so its count is the players online there, not seats.
+    pub fn own_row(&self, r: &Row) -> bool {
+        self.view_only_now() && !r.room
     }
 
     /// The selected row, whatever its state.
@@ -1400,6 +1421,8 @@ fn list_view(ui: &mut Ui, v: &mut LobbyView, lang: Lang, act: &mut Option<LobbyA
                 cell(ui, rect, cols[0], &r.name, font, ink);
                 let seats = if v.offline {
                     "-".into()
+                } else if v.own_row(r) {
+                    tr!(lang, "lobby.online_n", n = r.players)
                 } else {
                     format!("{}/{}", r.players, r.max)
                 };
@@ -1878,6 +1901,10 @@ fn status(v: &LobbyView, lang: Lang) -> Option<(Tone, String)> {
     // with arcade rooms on, listed rooms join from their row and the rest by code: the box says it
     if v.view_only_now() && !v.arcade_rooms {
         return Some((Tone::Notice, tr!(lang, "lobby.arcade_rooms_off")));
+    }
+    // a server's own row is no shared arcade: say how two friends meet (FRIENDLY MATCH pairs one arcade's seats only)
+    if v.selected_row().is_some_and(|r| v.own_row(r)) {
+        return Some((Tone::Notice, tr!(lang, "lobby.own_row_hint")));
     }
     if v.grey_now().is_none() && v.rows().is_empty() {
         return Some((Tone::Notice, empty_line(v, lang)));

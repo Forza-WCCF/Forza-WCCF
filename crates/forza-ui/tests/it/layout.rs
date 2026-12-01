@@ -1565,6 +1565,51 @@ fn quick_match_grey_with_no_open_arcade() {
     }
 }
 
+/// The 2017-18 lobby with the server's own arcade picked (no listed `room`): JOIN there plays from this PC and seats
+/// no one, so the row counts players online ("2 online", no "2/8"), and the status line says how two friends meet
+/// (HOST ARCADE and its code), above the buttons and inside the lobby.
+#[test]
+fn own_row_counts_online_and_says_how_friends_meet_1718() {
+    for lang in Lang::ALL {
+        let mut v = lobby::LobbyView::sample(lobby::Scenario::ArcadeCode);
+        v.code.clear();
+        v.arcades[0].room = false;
+        let mut h = harness(lobby::SIZE, 1.0, Edition::E1718, |ui| {
+            lobby::show(ui, &mut v, lang);
+        });
+        h.run_steps(4);
+        let drawn: Vec<String> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        let online = forza_ui::text(lang, "lobby.online_n", &[("n", "2")]);
+        assert!(drawn.contains(&online), "{} {drawn:?}", lang.code());
+        assert!(
+            !drawn.iter().any(|t| t.contains("/8")),
+            "{} {drawn:?}",
+            lang.code()
+        );
+        let hint = h
+            .get_by_label(&forza_ui::text(lang, "lobby.own_row_hint", &[]))
+            .rect();
+        let join = h
+            .get_by_label(&forza_ui::text(lang, "lobby.join", &[]))
+            .rect();
+        assert!(
+            hint.bottom() <= join.top() + 0.5
+                && hint.left() >= 0.0
+                && hint.right() <= lobby::SIZE.x,
+            "{} {hint:?} {join:?}",
+            lang.code()
+        );
+    }
+}
+
 /// View-only 2017-18 ARCADES offer no QUICK MATCH (it was there, always grey, with no reason); JOIN and HOST ARCADE
 /// stay, side by side.
 #[test]
