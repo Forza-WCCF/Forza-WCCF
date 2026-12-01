@@ -1565,6 +1565,32 @@ fn quick_match_grey_with_no_open_arcade() {
     }
 }
 
+/// View-only 2017-18 ARCADES offer no QUICK MATCH (it was there, always grey, with no reason); JOIN and HOST ARCADE
+/// stay, side by side.
+#[test]
+fn no_quick_match_on_view_only_arcades_1718() {
+    for lang in Lang::ALL {
+        let mut v = lobby::LobbyView::sample(lobby::Scenario::ArcadeCode);
+        let mut h = harness(lobby::SIZE, 1.0, Edition::E1718, |ui| {
+            lobby::show(ui, &mut v, lang);
+        });
+        h.run_steps(4);
+        let t = |k| forza_ui::text(lang, k, &[]);
+        assert!(
+            h.query_by_label(&t("lobby.quick")).is_none(),
+            "{}",
+            lang.code()
+        );
+        let join = h.get_by_label(&t("lobby.join")).rect();
+        let host = h.get_by_label(&t("lobby.host_arcade")).rect();
+        assert!(
+            join.right() <= host.left() && host.right() <= lobby::SIZE.x,
+            "{} {join:?} {host:?}",
+            lang.code()
+        );
+    }
+}
+
 /// Down, Down, Enter on the sample list joins the third row; Right switches to the VS rooms, F5 and Esc answer; H
 /// hosts a VS room, Enter in it is READY.
 #[test]

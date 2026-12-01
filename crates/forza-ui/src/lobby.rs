@@ -1466,28 +1466,24 @@ fn list_view(ui: &mut Ui, v: &mut LobbyView, lang: Lang, act: &mut Option<LobbyA
                 .clicked()
         };
         // ARCADES: QUICK MATCH joins the open arcade with the lowest ping (launcher::lobby::quick_arcade), so with none
-        // it is grey and says why, as JOIN does
-        let quick = live && !v.view_only_now();
+        // it is grey and says why, as JOIN does. View-only 2017-18 ARCADES never take it: not offered there.
         let none_open =
             v.kind == Kind::Arcades && !v.arcades.iter().any(|r| r.state == RowState::Open);
-        let clicked = ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            let clicked = on(
-                ui,
-                quick && !none_open,
-                tr!(lang, "lobby.quick"),
-                Cab::Plain,
-            );
-            if quick && none_open {
-                ui.label(
-                    egui::RichText::new(tr!(lang, "lobby.quick_none"))
-                        .font(theme::body(12.0))
-                        .color(theme::TEXT_DIM),
-                );
-            }
-            clicked
+        let clicked = (!v.view_only_now()).then(|| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let clicked = on(ui, live && !none_open, tr!(lang, "lobby.quick"), Cab::Plain);
+                if live && none_open {
+                    ui.label(
+                        egui::RichText::new(tr!(lang, "lobby.quick_none"))
+                            .font(theme::body(12.0))
+                            .color(theme::TEXT_DIM),
+                    );
+                }
+                clicked
+            })
         });
-        if clicked.inner {
+        if clicked.is_some_and(|c| c.inner) {
             *act = Some(LobbyAction::QuickMatch);
         }
         let join = ui.vertical(|ui| {
