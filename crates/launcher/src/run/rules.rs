@@ -72,6 +72,21 @@ pub fn session_line(mode: &Mode, arcade: Option<&str>, seat: u8, projector: Opti
     )
 }
 
+/// The line once the club came along: an online-VS run plays on this PC, in no arcade.
+pub fn club_in_key(mode: &Mode) -> &'static str {
+    if matches!(mode, Mode::Vs(_)) {
+        "launcher.club_in_vs"
+    } else {
+        "launcher.club_in"
+    }
+}
+
+/// A line after the run's start: online VS tells how two friends meet (FRIENDLY MATCH pairs one arcade's seats only)
+/// when `arcade_rooms` (2017-18 with [`arcade_1718_on`]): otherwise the HOST ARCADE it points at is not there.
+pub fn start_note_key(mode: &Mode, arcade_rooms: bool) -> Option<&'static str> {
+    (arcade_rooms && matches!(mode, Mode::Vs(_))).then_some("launcher.run_vs_friend")
+}
+
 /// The Universal Cup a run's control gets from the saved choice (data\settings.json `cup`, read at `now`): the host
 /// dialog's for a server, the PLAY tab's for local play, the same plan either way; VS keeps the game's times.
 pub fn cup_plan(mode: &Mode, settings: &serde_json::Value, now: u32) -> Result<CupPlan, CupRefused> {
@@ -549,6 +564,23 @@ pub fn tunnel_ports(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn online_vs_says_it_is_no_arcade() {
+        let vs = Mode::Vs("5.6.7.8".into());
+        assert_eq!(club_in_key(&vs), "launcher.club_in_vs");
+        assert_eq!(start_note_key(&vs, true), Some("launcher.run_vs_friend"));
+        assert_eq!(
+            start_note_key(&vs, false),
+            None,
+            "no arcade rooms: no HOST ARCADE to point at"
+        );
+        let guest = Mode::Remote("1.2.3.4".into(), None);
+        assert_eq!(club_in_key(&guest), "launcher.club_in");
+        for m in [Mode::Local, Mode::Server, Mode::LanServer, guest] {
+            assert_eq!(start_note_key(&m, true), None, "{m:?}");
+        }
+    }
 
     #[test]
     fn a_joining_tunnel_leaves_the_ports_this_pc_listens_on() {

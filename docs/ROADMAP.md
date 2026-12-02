@@ -66,11 +66,12 @@ Release 1 (1.0.0) waits on the live gates in #314.
 
 ## Online lobby view
 
-ONLINE lists the arcades (ARCADE x/8) and VS rooms (VS x/2) a server knows; the address stays the fallback under "Direct
-address". A lobby only picks which arcade or VS room the next run joins: the game still matches in its own ENTRY window,
-so a join says "you play from the next ENTRY, in about m:ss". L0 sample view, L1 2010–11 arcades from the desk
-(`LOBBY`/`RESERVE`/`TICKET`), L2 gamepad and Rejoin, L3 2017–18 VS rooms (`CREATE`/`READY`, pairing by room): built,
-live gates open (B7, #314). L4 2017–18 arcades via the hub: planned (#320). Choices: random club ids only; CREATE is VS
-only (an arcade is a server with the control and engines); every room has a code; the project's server is the default;
-region and language declared, no geo-IP; other versions greyed with "needs version X"; both VS runs start after READY
-and a 5 s countdown.
+ONLINE lists the arcades (ARCADE x/8; a 2017–18 server's own arcade shows its players online, as it seats no one) and VS
+rooms (VS x/2) a server knows; the address stays the fallback under "Direct address". A lobby only picks which arcade or
+VS room the next run joins: the game still matches in its own ENTRY window, so a join says "you play from the next
+ENTRY, in about m:ss". L0 sample view, L1 2010–11 arcades from the desk (`LOBBY`/`RESERVE`/`TICKET`), L2 gamepad and
+Rejoin, L3 2017–18 VS rooms (`CREATE`/`READY`, pairing by room): built, live gates open (B7, #314), and hidden in the
+Launcher while `VS_LOBBY` is off (`crates/forza-ui/src/lobby.rs`, on hold). L4 2017–18 arcades via the hub: planned
+(#320). Choices: random club ids only; CREATE is VS only (an arcade is a server with the control and engines); every
+room has a code; the project's server is the default; region and language declared, no geo-IP; other versions greyed
+with "needs version X"; both VS runs start after READY and a 5 s countdown.
