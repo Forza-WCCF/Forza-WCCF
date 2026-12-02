@@ -297,8 +297,41 @@ fn parse_f(p: &[u8]) -> Option<(usize, [u8; 4], &[u8])> {
     Some((usize::from(seat), [a, b, c, d], payload))
 }
 
+/// `relay_install`'s check of the two import slots `held` (`sendto`, `recvfrom`) against ws2_32's own `ws2`: the
+/// `sendto` the relay passes packets on to, or `None` when the slots are not the ones read. `recvfrom` must be ws2_32's
+/// (it proves the slot layout); `sendto` may already be the 2017-18 guard's address check (wccfnet.dll rewrites that
+/// slot before the panel loads, [`guard_owns`] says whose it is): the relay then chains to the guard, so every packet
+/// the game sends still passes the guard.
+fn chain_sendto(
+    held: (usize, usize),
+    ws2: (usize, usize),
+    guard_owns: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    (held.1 == ws2.1 && (held.0 == ws2.0 || guard_owns(held.0))).then_some(held.0)
+}
+
+/// The base of the module that holds address `f` (0: none).
+fn module_of(f: usize) -> usize {
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleHandleExW,
+    };
+    let mut h = HMODULE::default();
+    // SAFETY: a lookup by address; the handle is not kept counted.
+    let ok = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            windows::core::PCWSTR(f as *const u16),
+            &mut h,
+        )
+    };
+    if ok.is_ok() { h.0 as usize } else { 0 }
+}
+
 fn real_sendto() -> SendtoFn {
-    // SAFETY: set by `relay_install` or `relay_selftest` from ws2_32's `sendto` before any hook can run.
+    // SAFETY: set by `relay_install` (ws2_32's `sendto` or the guard's check in front of it) or `relay_selftest`
+    // before any hook can run.
     unsafe { std::mem::transmute::<usize, SendtoFn>(REAL_SENDTO.load(Acquire)) }
 }
 
@@ -606,10 +639,13 @@ pub fn relay_install(e1718: bool, log: fn(&str)) {
             *(slot_recvfrom as *const usize),
         )
     };
-    if held != (st, rf) {
+    // SAFETY: a plain module lookup.
+    let guard = unsafe { GetModuleHandleW(w!("wccfnet.dll")) }.map_or(0, |h| h.0 as usize);
+    let Some(next_sendto) = chain_sendto(held, (st, rf), |f| guard != 0 && module_of(f) == guard)
+    else {
         return say("relay: off - the game's sendto / recvfrom imports are not the ones read");
-    }
-    REAL_SENDTO.store(st, Release);
+    };
+    REAL_SENDTO.store(next_sendto, Release);
     REAL_RECVFROM.store(rf, Release);
     *RELAY.lock().unwrap_or_else(|e| e.into_inner()) = SockaddrIn::new(ip, port);
     MY_SEAT.store(seat as u32, Relaxed);
@@ -986,6 +1022,33 @@ mod tests {
 
     fn sa(ip: [u8; 4], port: u16) -> SockaddrIn {
         SockaddrIn::new(ip, port)
+    }
+
+    /// The 2017-18 guard (wccfnet.dll) rewrites the game's `sendto` slot before the panel loads: the relay chains to
+    /// it instead of staying off (0.7.0-0.7.5 refused, so no in-arcade match packet ever crossed between two PCs).
+    #[test]
+    fn relay_chains_to_the_guards_sendto() {
+        let ws2 = (0x7000_1000, 0x7000_2000);
+        let guard = 0x6000_0500;
+        let in_guard = |f: usize| (0x6000_0000..0x6001_0000).contains(&f);
+        // untouched slots: ws2_32's own
+        assert_eq!(chain_sendto(ws2, ws2, in_guard), Some(ws2.0));
+        // the guard holds sendto: chain to the guard, never past it
+        assert_eq!(chain_sendto((guard, ws2.1), ws2, in_guard), Some(guard));
+        // anything else in the sendto slot, or a recvfrom slot that is not ws2_32's: not the slots read
+        assert_eq!(chain_sendto((0x0050_0000, ws2.1), ws2, in_guard), None);
+        assert_eq!(chain_sendto((ws2.0, guard), ws2, in_guard), None);
+        assert_eq!(chain_sendto((guard, 0x0050_0000), ws2, |_| true), None);
+    }
+
+    /// `module_of` finds this test program's own module for one of its functions, and none for an unmapped address.
+    #[test]
+    fn module_of_own_code() {
+        // SAFETY: a plain module lookup.
+        let me = unsafe { GetModuleHandleW(None) }.map_or(0, |h| h.0 as usize);
+        assert_ne!(me, 0);
+        assert_eq!(module_of(module_of as fn(usize) -> usize as usize), me);
+        assert_eq!(module_of(0x10), 0);
     }
 
     #[test]
