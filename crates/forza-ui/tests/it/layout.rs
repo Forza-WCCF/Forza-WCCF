@@ -1578,15 +1578,7 @@ fn own_row_counts_online_and_says_how_friends_meet_1718() {
             lobby::show(ui, &mut v, lang);
         });
         h.run_steps(4);
-        let drawn: Vec<String> = h
-            .output()
-            .shapes
-            .iter()
-            .filter_map(|c| match &c.shape {
-                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
-                _ => None,
-            })
-            .collect();
+        let drawn = drawn_texts(&h);
         let online = forza_ui::text(lang, "lobby.online_n", &[("n", "2")]);
         assert!(drawn.contains(&online), "{} {drawn:?}", lang.code());
         assert!(
@@ -1607,7 +1599,43 @@ fn own_row_counts_online_and_says_how_friends_meet_1718() {
             "{} {hint:?} {join:?}",
             lang.code()
         );
+        // a listed arcade room picked under it (2017-18) and a 2010-11 list keep "n/max" and say nothing
+        for (edition, scenario, pick) in [
+            (Edition::E1718, lobby::Scenario::OwnRow, 1),
+            (Edition::E1011, lobby::Scenario::List, 0),
+        ] {
+            let mut v = lobby::LobbyView::sample(scenario);
+            v.selected = pick;
+            let seats = format!("{}/{}", v.arcades[pick].players, v.arcades[pick].max);
+            let mut h = harness(lobby::SIZE, 1.0, edition, |ui| {
+                lobby::show(ui, &mut v, lang);
+            });
+            h.run_steps(4);
+            let drawn = drawn_texts(&h);
+            assert!(
+                drawn.contains(&seats),
+                "{} {scenario:?} {drawn:?}",
+                lang.code()
+            );
+            assert!(
+                h.query_by_label(&forza_ui::text(lang, "lobby.own_row_hint", &[]))
+                    .is_none(),
+                "{} {scenario:?}",
+                lang.code()
+            );
+        }
     }
+}
+
+fn drawn_texts(h: &Harness<'_>) -> Vec<String> {
+    h.output()
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// View-only 2017-18 ARCADES offer no QUICK MATCH (it was there, always grey, with no reason); JOIN and HOST ARCADE
