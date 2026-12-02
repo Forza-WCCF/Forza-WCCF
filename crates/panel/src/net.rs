@@ -21,7 +21,7 @@ use std::ffi::c_void;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU32, AtomicUsize,
-    Ordering::{Acquire, Relaxed, Release},
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -329,6 +329,37 @@ fn module_of(f: usize) -> usize {
     if ok.is_ok() { h.0 as usize } else { 0 }
 }
 
+/// The slot through which the module at `base` calls ws2_32's `name` (ordinal `ordinal`), if its import table has one.
+///
+/// # Safety
+/// `base` is a module loaded in this process.
+unsafe fn ws2_slot(base: usize, name: &std::ffi::CStr, ordinal: u16) -> Option<usize> {
+    use forza_native::By;
+    // SAFETY: the caller's contract.
+    unsafe { forza_native::imports(base as *const u8) }
+        .filter(|d| d.name().to_bytes().eq_ignore_ascii_case(b"ws2_32.dll"))
+        .find_map(|d| {
+            d.find(By::Name(name))
+                .or_else(|| d.find(By::Ordinal(ordinal)))
+        })
+        .map(|slot| slot as usize)
+}
+
+/// `relay_install`'s choice of what the hooks pass on to ([`chain_sendto`]): stored for [`real_sendto`] and
+/// [`real_recvfrom`]; false (nothing stored) when the slots are not the ones read.
+fn relay_arm(
+    held: (usize, usize),
+    ws2: (usize, usize),
+    guard_owns: impl Fn(usize) -> bool,
+) -> bool {
+    let Some(next_sendto) = chain_sendto(held, ws2, guard_owns) else {
+        return false;
+    };
+    REAL_SENDTO.store(next_sendto, Release);
+    REAL_RECVFROM.store(ws2.1, Release);
+    true
+}
+
 fn real_sendto() -> SendtoFn {
     // SAFETY: set by `relay_install` (ws2_32's `sendto` or the guard's check in front of it) or `relay_selftest`
     // before any hook can run.
@@ -587,7 +618,8 @@ fn relay_watch() {
 }
 
 /// `relay_install`: seat n's cabinet on a server (the run set `WCCF_RELAY` and `WCCF_SEAT`). Both editions: the
-/// program must be `client_Release.exe` and the two slots must hold ws2_32's own `sendto` / `recvfrom`.
+/// program must be `client_Release.exe`, the `recvfrom` slot must hold ws2_32's own, and the `sendto` slot ws2_32's own
+/// or, when it is the program's ws2_32 `sendto` import, wccfnet.dll's check ([`chain_sendto`]).
 pub fn relay_install(e1718: bool, log: fn(&str)) {
     let _ = LOG.set(log);
     let Ok(v) = std::env::var("WCCF_RELAY") else {
@@ -641,12 +673,17 @@ pub fn relay_install(e1718: bool, log: fn(&str)) {
     };
     // SAFETY: a plain module lookup.
     let guard = unsafe { GetModuleHandleW(w!("wccfnet.dll")) }.map_or(0, |h| h.0 as usize);
-    let Some(next_sendto) = chain_sendto(held, (st, rf), |f| guard != 0 && module_of(f) == guard)
-    else {
-        return say("relay: off - the game's sendto / recvfrom imports are not the ones read");
+    // the guard rewrites only the program's real sendto import with its 6-argument check (hosts.rs `addr_hooks`): the
+    // slot read must be that import, not another the guard hooks on a client build whose table moved
+    let guards_sendto = |f| {
+        guard != 0
+            && module_of(f) == guard
+            // SAFETY: the program's own module, loaded for its life.
+            && unsafe { ws2_slot(me.0 as usize, c"sendto", 20) } == Some(slot_sendto)
     };
-    REAL_SENDTO.store(next_sendto, Release);
-    REAL_RECVFROM.store(rf, Release);
+    if !relay_arm(held, (st, rf), guards_sendto) {
+        return say("relay: off - the game's sendto / recvfrom imports are not the ones read");
+    }
     *RELAY.lock().unwrap_or_else(|e| e.into_inner()) = SockaddrIn::new(ip, port);
     MY_SEAT.store(seat as u32, Relaxed);
     RELAY_LOOPBACK.store(e1718, Relaxed);
@@ -661,11 +698,25 @@ pub fn relay_install(e1718: bool, log: fn(&str)) {
         ));
     }
     RELAY_ON.store(true, Release); // before the slots change: the hooks must find it on
-    // SAFETY: the slots are writable now; the hooks have the real functions' signatures.
-    unsafe {
-        *(slot_sendto as *mut usize) = relay_sendto as *const () as usize;
-        *(slot_recvfrom as *mut usize) = relay_recvfrom as *const () as usize;
+    // only over the values read: a hook another module wrote since then is kept, never lost (the relay stays off)
+    // SAFETY: the slots are writable now and aligned import slots; the hooks have the real functions' signatures.
+    let swapped = unsafe {
+        let swap = |slot: usize, was: usize, hook: usize| {
+            AtomicUsize::from_ptr(slot as *mut usize)
+                .compare_exchange(was, hook, AcqRel, Acquire)
+                .is_ok()
+        };
+        let ok = swap(slot_sendto, held.0, relay_sendto as *const () as usize)
+            && swap(slot_recvfrom, held.1, relay_recvfrom as *const () as usize);
         let _ = VirtualProtect(lo, 8, old, &mut old);
+        ok
+    };
+    if !swapped {
+        // a hook already in the sendto slot only passes on to `held.0` while the relay is off
+        RELAY_ON.store(false, Release);
+        return say(
+            "relay: off - the game's sendto / recvfrom imports changed while the relay was put in",
+        );
     }
     std::thread::spawn(relay_watch);
     say(&format!(
@@ -1049,6 +1100,115 @@ mod tests {
         assert_ne!(me, 0);
         assert_eq!(module_of(module_of as fn(usize) -> usize as usize), me);
         assert_eq!(module_of(0x10), 0);
+        // a function of another loaded DLL: that DLL, as for wccfnet.dll's check in the game
+        // SAFETY: plain module lookups; ws2_32 is loaded (this program imports it).
+        let (ws, st) = unsafe {
+            let ws = GetModuleHandleW(w!("ws2_32.dll")).unwrap();
+            (
+                ws.0 as usize,
+                GetProcAddress(ws, PCSTR(c"sendto".as_ptr().cast())).unwrap() as usize,
+            )
+        };
+        assert_eq!(module_of(st), ws);
+        assert_ne!(ws, me);
+    }
+
+    /// `ws2_slot` finds this program's own ws2_32 import slot, holding ws2_32's function, and none for a name it lacks.
+    #[test]
+    fn ws2_slot_of_own_imports() {
+        // SAFETY: plain module lookups; this program imports WSAGetLastError (the `extern` block above).
+        unsafe {
+            let me = GetModuleHandleW(None).unwrap().0 as usize;
+            let ws = GetModuleHandleW(w!("ws2_32.dll")).unwrap();
+            let f = GetProcAddress(ws, PCSTR(c"WSAGetLastError".as_ptr().cast())).unwrap() as usize;
+            let slot = ws2_slot(me, c"WSAGetLastError", 111).unwrap();
+            assert_eq!(*(slot as *const usize), f);
+            assert_eq!(ws2_slot(me, c"no_such_import", 0xFFFE), None);
+        }
+    }
+
+    /// What reached the stub guard's `sendto` (address, port, bytes); and how often the stub ws2_32 `sendto` ran.
+    type Sent = ([u8; 4], u16, Vec<u8>);
+    static GUARD_SAW: Mutex<Vec<Sent>> = Mutex::new(Vec::new());
+    static WS2_CALLS: AtomicU32 = AtomicU32::new(0);
+    /// The address the stub guard refuses, as wccfnet.dll refuses the publisher's.
+    const BLOCKED: [u8; 4] = [198, 51, 100, 9];
+
+    unsafe extern "system" fn stub_guard(
+        _: usize,
+        buf: *const u8,
+        len: i32,
+        _: i32,
+        to: *const c_void,
+        _: i32,
+    ) -> i32 {
+        // SAFETY: relay_sendto's callers pass a sockaddr_in and `len` bytes.
+        let (a, p) = unsafe {
+            (
+                to.cast::<SockaddrIn>().read_unaligned(),
+                std::slice::from_raw_parts(buf, len as usize).to_vec(),
+            )
+        };
+        if a.addr == BLOCKED {
+            return SOCKET_ERROR;
+        }
+        GUARD_SAW
+            .lock()
+            .unwrap()
+            .push((a.addr, u16::from_be(a.port), p));
+        len
+    }
+
+    unsafe extern "system" fn stub_ws2(
+        _: usize,
+        _: *const u8,
+        len: i32,
+        _: i32,
+        _: *const c_void,
+        _: i32,
+    ) -> i32 {
+        WS2_CALLS.fetch_add(1, Relaxed);
+        len
+    }
+
+    /// With the guard in the game's sendto slot, `relay_arm` keeps the guard's pointer and every packet the hook sends,
+    /// relayed or not, goes through it: a blocked address stays refused, nothing reaches ws2_32's `sendto` directly.
+    #[test]
+    fn relay_sends_through_the_guard() {
+        let (guard, ws2) = (
+            stub_guard as SendtoFn as usize,
+            stub_ws2 as SendtoFn as usize,
+        );
+        let rf = 0x7000_2000;
+        assert!(!relay_arm((0x0050_0000, rf), (ws2, rf), |f| f == guard));
+        assert!(relay_arm((guard, rf), (ws2, rf), |f| f == guard));
+        *RELAY.lock().unwrap() = sa([192, 0, 2, 1], 20941);
+        MY_SEAT.store(1, Relaxed);
+        RELAY_ON.store(true, Release);
+        let send = |to: SockaddrIn, data: &[u8]| {
+            // SAFETY: our buffers, sized as passed.
+            unsafe {
+                relay_sendto(
+                    7,
+                    data.as_ptr(),
+                    data.len() as i32,
+                    0,
+                    (&raw const to).cast(),
+                    SA_LEN as i32,
+                )
+            }
+        };
+        assert_eq!(send(sa(BLOCKED, 80), b"x"), SOCKET_ERROR);
+        assert_eq!(send(sa([192, 0, 2, 50], 80), b"ok"), 2);
+        send(sa([203, 0, 113, 5], 20002), b"mv"); // seat 2: to the relay
+        RELAY_ON.store(false, Release);
+        let saw = GUARD_SAW.lock().unwrap().clone();
+        assert_eq!(saw.first(), Some(&([192, 0, 2, 50], 80, b"ok".to_vec())));
+        assert!(
+            saw.contains(&([192, 0, 2, 1], 20941, b"WRL1D\x02\x01mv".to_vec())),
+            "{saw:?}"
+        );
+        assert_eq!(WS2_CALLS.load(Relaxed), 0, "a packet skipped the guard");
     }
 
     #[test]
