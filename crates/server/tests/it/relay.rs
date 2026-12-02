@@ -185,6 +185,48 @@ fn two_matches_in_one_arcade_stay_apart() {
     }
 }
 
+/// A paired seat leaves mid-match (its game window closed, its socket gone): the seat left playing keeps sending to it,
+/// which on Windows makes the relay's socket report "port unreachable"; the relay keeps serving the seat that stayed
+/// (its echo answered, nothing of its own sent back to it), so the stayer's game sees only silence from the leaver and
+/// takes the game's own drop to the CPU (`client_Release.exe` 0x4B1940: TIMEOUT(ON) -> sub_4B1F90). A seat that comes
+/// back on a new socket of the same PC plays again at once.
+#[test]
+fn a_seat_that_leaves_mid_match_leaves_the_other_seat_served() {
+    let relay = start(config(Edition::E1718, 30.0), capture().0).unwrap();
+    let (leaver, stayer) = (udp_client(), udp_client());
+    let mut buf = [0u8; 256];
+    let mut recv = |s: &std::net::UdpSocket, t: Duration| {
+        s.set_read_timeout(Some(t)).unwrap();
+        s.recv(&mut buf).ok().map(|n| buf[..n].to_vec())
+    };
+    send(&leaver, b"WRL1R\x01", relay.addr());
+    send(&stayer, b"WRL1R\x02", relay.addr());
+    send(&leaver, b"WRL1D\x02\x01a", relay.addr());
+    assert_eq!(recv(&stayer, LATE).unwrap(), b"WRL1F\x01\x7f\x00\x00\x01a");
+    drop(leaver);
+    for round in 0..30u8 {
+        send(
+            &stayer,
+            &[b"WRL1D\x01\x02".as_slice(), &[round]].concat(),
+            relay.addr(),
+        );
+    }
+    send(&stayer, b"WRL1Palive", relay.addr());
+    assert_eq!(
+        recv(&stayer, LATE).as_deref(),
+        Some(b"WRL1Qalive".as_slice()),
+        "the relay stopped serving the seat that stayed"
+    );
+    assert_eq!(
+        recv(&stayer, Duration::from_millis(300)),
+        None,
+        "a packet came back to the stayer"
+    );
+    let back = udp_client();
+    send(&back, b"WRL1D\x02\x01b", relay.addr());
+    assert_eq!(recv(&stayer, LATE).unwrap(), b"WRL1F\x01\x7f\x00\x00\x01b");
+}
+
 /// A 2017-18 frame-sync datagram (layout in `desync.rs`) carrying frames `f-5..=f` with values from `value`.
 fn sync_packet(f: u16, value: impl Fn(u16) -> u32) -> Vec<u8> {
     let mut p = vec![0u8; 520];
