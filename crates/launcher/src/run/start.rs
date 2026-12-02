@@ -716,7 +716,8 @@ impl Run<'_> {
                 .arg("edition", self.edition.name())
                 .arg("folder", self.game.display()),
         );
-        if let Some(k) = rules::start_note_key(&self.mode) {
+        let arcade_rooms = self.edition == Edition::E1718 && rules::arcade_1718_on(&self.kit.settings());
+        if let Some(k) = rules::start_note_key(&self.mode, arcade_rooms) {
             self.tell("  ", &Text::key(k));
         }
         if self.edition == Edition::E1718 {
