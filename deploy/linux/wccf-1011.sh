@@ -4,10 +4,11 @@
 #   start  - supervisor first, then the two services (they read control's log, which the supervisor names)
 #   stop   - the services, then the supervisor
 #   status - supervisor status, the services' pids, the listening ports
-# FORZA_HOME (default /srv/forza-wccf) holds 1011/ (the supervisor tree, crates/linux-host/README.md) and relay/
-# (forza-server, projector_relay.py, data/). Run as the service user (wccf-1011.service does).
+# FORZA_HOME (default: this script's folder, /srv/forza-wccf in docs/SELF-HOSTING.md) holds 1011/ (the supervisor
+# tree, crates/linux-host/README.md) and relay/ (forza-server, projector_relay.py, data/). Run as the service user
+# (wccf-1011.service does).
 set -euo pipefail
-H="${FORZA_HOME:-/srv/forza-wccf}"
+H="${FORZA_HOME:-$(cd "$(dirname "$0")" && pwd)}"
 D="$H/relay"
 S="$H/1011"
 SUP="$S/target/release/wccf-linux-server"
@@ -40,6 +41,8 @@ start)
     grep -q '^WAIT_PROJECTOR=0' "$S/runtime/local/ctrl_user_option.conf" || { echo "REFUSED: WAIT_PROJECTOR is not 0"; exit 1; }
     [ -x "$D/forza-server" ] || { echo "REFUSED: $D/forza-server is missing"; exit 1; }
     [ -f "$D/projector_relay.py" ] || { echo "REFUSED: $D/projector_relay.py is missing"; exit 1; }
+    # an older supervisor ignores the switch and binds TCP 20030 / UDP 20040 itself
+    grep -q WCCF_EXTERNAL_DESK "$SUP" || { echo "REFUSED: $SUP has no WCCF_EXTERNAL_DESK switch"; exit 1; }
     WCCF_ROOT="$S" WCCF_EXTERNAL_DESK=1 "$SUP" start
     game_log="$(sed -n 's/.* logs=\([^ ]*\).*/\1/p' "$S/run/ready")/game.log"
     [ -f "$game_log" ] || { echo "control's log $game_log is missing"; exit 1; }
