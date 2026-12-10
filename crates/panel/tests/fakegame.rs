@@ -393,7 +393,7 @@ fn board_and_buttons_with_real_data() {
         "board: table",
         "language it, hover delay 0.3 s",
         "links: affinity 1 listed pair(s) of 5 player(s), default rule off",
-        "- 3 pair(s), 1 drawn (150+), 0 golden",
+        "- 3 pair(s), 1 drawn (151+), 0 golden",
     ] {
         assert!(log.contains(line), "the panel's log has no '{line}'");
     }

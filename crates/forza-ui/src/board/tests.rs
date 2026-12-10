@@ -1757,3 +1757,20 @@ fn without_the_gate_the_board_has_no_box() {
     r.drag(&mut b, from, from + vec2(30.0, 0.0));
     assert_eq!(b.spots[1..], was[1..]);
 }
+
+/// The 2010-11 client's draw compares: no line to 150, thin 151-200, thick 201-254, gold at 255.
+#[test]
+fn link_stages_match_the_clients_draw_steps() {
+    let (thin, thick, gold) = (Some(Stage::Thin), Some(Stage::Thick), Some(Stage::Gold));
+    for (v, want) in [
+        (0, None),
+        (150, None),
+        (151, thin),
+        (200, thin),
+        (201, thick),
+        (254, thick),
+        (255, gold),
+    ] {
+        assert_eq!(Stage::of(v), want, "{v}");
+    }
+}

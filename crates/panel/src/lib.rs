@@ -2688,10 +2688,10 @@ impl Render {
         };
         let club = club.map(|c| c.by_cards()).unwrap_or_default();
         log(&format!(
-            "links: club card {} - {} pair(s), {} drawn (150+), {} golden",
+            "links: club card {} - {} pair(s), {} drawn (151+), {} golden",
             card.display(),
             club.len(),
-            club.values().filter(|&&v| v >= 150).count(),
+            club.values().filter(|&&v| v > 150).count(),
             club.values().filter(|&&v| v == 255).count()
         ));
         self.st.links = forza_ui::board::Links {
