@@ -1372,8 +1372,9 @@ impl Run<'_> {
                 let server = choices::panel_value(&panel, "server").unwrap_or_default();
                 self.club = None;
                 self.visit.club = None;
+                // a stopped start (the server may hold the club) says so itself; a refused club is told as VS's
                 self.bring_club(choices::resolve(&server, self.p.seat_port), 1, &server)
-                    .and_then(|r| r)
+                    .map_err(Failed)?
                     .map_err(|why| Failed(Text::key("launcher.run_vs_club_refused").part("why", why)))?;
             } else {
                 self.club_leftover(&self.kit.save().join("gamesvr"));
@@ -1475,8 +1476,7 @@ impl Run<'_> {
                 self.tell("  ", &Text::key(rules::club_in_key(&self.mode)));
                 Ok(Ok(()))
             }
-            Err(club::NotIn::Home(why)) => Ok(Err(Text::Raw(why))),
-            Err(club::NotIn::Held(why)) => Err(Text::key("launcher.club_held").arg("error", why)),
+            Err(why) => rules::club_not_in(why, &self.mode).map(Err),
         }
     }
 

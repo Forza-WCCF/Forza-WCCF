@@ -2,6 +2,7 @@
 //! what a game window's end means, whether a run went wrong, which seat an online PC takes and when RESTART NOW needs
 //! only the cabinet.  Their cases are ported from test_ended.py, test_take_seat.py and play.py's own rules.
 
+use forza::online::club::NotIn;
 use forza::online::seat::{Fault, SeatError};
 use forza_ui::lobby::{CupPlan, CupRefused};
 
@@ -78,6 +79,20 @@ pub fn club_in_key(mode: &Mode) -> &'static str {
         "launcher.club_in_vs"
     } else {
         "launcher.club_in"
+    }
+}
+
+/// A club the bring left home -> `Ok`: said, and the game starts on what the arcade has for the card; `Err`: the
+/// arcade may hold the club with nothing to bring it home, so the start stops (#462).
+pub fn club_not_in(why: NotIn, mode: &Mode) -> Result<Text, Text> {
+    match why {
+        NotIn::Home(why) => Ok(Text::Raw(why)),
+        NotIn::Held(why) => Err(Text::key(if matches!(mode, Mode::Vs(_)) {
+            "launcher.club_held_vs"
+        } else {
+            "launcher.club_held"
+        })
+        .arg("error", why)),
     }
 }
 
@@ -580,6 +595,17 @@ mod tests {
         for m in [Mode::Local, Mode::Server, Mode::LanServer, guest] {
             assert_eq!(start_note_key(&m, true), None, "{m:?}");
         }
+    }
+
+    #[test]
+    fn a_club_the_arcade_may_hold_stops_the_start() {
+        let vs = Mode::Vs("5.6.7.8".into());
+        let guest = Mode::Remote("1.2.3.4".into(), None);
+        let home = club_not_in(NotIn::Home("refused".into()), &guest);
+        assert_eq!(home, Ok(Text::Raw("refused".into())));
+        let held = |m: &Mode| club_not_in(NotIn::Held("lost".into()), m);
+        assert_eq!(held(&guest), Err(Text::key("launcher.club_held").arg("error", "lost")));
+        assert_eq!(held(&vs), Err(Text::key("launcher.club_held_vs").arg("error", "lost")));
     }
 
     #[test]
