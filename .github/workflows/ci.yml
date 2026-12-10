@@ -110,6 +110,8 @@ jobs:
         run: git ls-files -z '*.sh' ':!:legacy/' | xargs -0 shellcheck xtask/commit-msg
       - name: python compiles
         run: python3 -m py_compile crates/server/python/*.py deploy/linux/*.py
+      - name: deploy script tests (swap-1011.sh against fakes)
+        run: sh deploy/linux/tests/swap-1011.sh
       - name: actionlint
         run: |
           curl -fsSL -o /tmp/al.tgz "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"

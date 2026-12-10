@@ -41,6 +41,8 @@ start)
     grep -q '^WAIT_PROJECTOR=0' "$S/runtime/local/ctrl_user_option.conf" || { echo "REFUSED: WAIT_PROJECTOR is not 0"; exit 1; }
     [ -x "$D/forza-server" ] || { echo "REFUSED: $D/forza-server is missing"; exit 1; }
     [ -f "$D/projector_relay.py" ] || { echo "REFUSED: $D/projector_relay.py is missing"; exit 1; }
+    # an older supervisor ignores the switch and binds TCP 20030 / UDP 20040 itself
+    grep -q WCCF_EXTERNAL_DESK "$SUP" || { echo "REFUSED: $SUP has no WCCF_EXTERNAL_DESK switch"; exit 1; }
     WCCF_ROOT="$S" WCCF_EXTERNAL_DESK=1 "$SUP" start
     game_log="$(sed -n 's/.* logs=\([^ ]*\).*/\1/p' "$S/run/ready")/game.log"
     [ -f "$game_log" ] || { echo "control's log $game_log is missing"; exit 1; }

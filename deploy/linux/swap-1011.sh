@@ -9,9 +9,9 @@
 #   sudo sh swap-1011.sh apply      gate, trial, backups, gate again, stop wccf-1011, install, start, verify
 #   sudo sh swap-1011.sh verify     live checks only
 #   sudo sh swap-1011.sh rollback   the files from the last apply back, stop, start, verify
-# verify and rollback also run from the copy apply keeps: sudo sh $FORZA_HOME/backup-1011/swap-1011.sh rollback
+# verify and rollback also run from the copy apply keeps: sudo FORZA_HOME=<home> sh <home>/backup-1011/swap-1011.sh rollback
 # The gate: no remote TCP peer on 20002, 20030 or 20031, control's game.log read with no player seat, the minute not
-# :50-:59. 2017-18 peers do not block it: wccf-1011 shares nothing with forza-1718.
+# :50-:59, the time not 04:40-05:10 (wccf-1011-restart.timer restarts the unit at 05:00). 2017-18 peers do not block it: wccf-1011 shares nothing with forza-1718.
 # FORZA_HOME: the server's home (default /srv/wccf, the layout on the project's own server).
 set -eu
 cd "$(dirname "$0")"
@@ -24,6 +24,7 @@ dst() { if [ "$1" = wccf-1011.sh ]; then echo "$H/$1"; else echo "$D/$1"; fi; }
 gate() {
   ok=0; pre=$(FORZA_HOME=$H sh "$K/precheck.sh" 2>&1) || true
   printf '%s\n' "$pre" | sed -n '/== seats/,/== services/p'
+  ss -Htn >/dev/null 2>&1 || { echo "FAIL ss does not run"; ok=1; }
   p=$(ss -Htn state established '( sport = :20002 or sport = :20030 or sport = :20031 )' | awk '{print $3, $4}' |
       grep -v -E '(^| )(127\.0\.0\.1|\[::1\]|\[::ffff:127\.0\.0\.1\]):' || true)
   if [ -z "$p" ]; then echo "PASS no remote peer on 20002/20030/20031"; else echo "$p"; echo "FAIL a 2010-11 PC is connected"; ok=1; fi
@@ -31,12 +32,16 @@ gate() {
   else echo "FAIL game.log unread or a player seat"; ok=1; fi
   m=$(date +%M)
   if [ "$m" -lt 50 ]; then echo "PASS minute :$m"; else echo "FAIL minute :$m is in :50-:59"; ok=1; fi
+  hm=$(date +%H%M)
+  if [ "$hm" -lt 440 ] || [ "$hm" -gt 510 ]; then echo "PASS time $hm"; else echo "FAIL time $hm is near the 05:00 restart"; ok=1; fi
   return $ok
 }
 
 trial() {
-  sha256sum -c forza-server.sha256; sudo -u wccf ./forza-server --version  # never run the upload as root
-  bash -n wccf-1011.sh
+  # explicit returns: set -e is off inside a function called as `trial || ...`
+  sha256sum -c forza-server.sha256 || return 1
+  sudo -u wccf ./forza-server --version || return 1  # never run the upload as root
+  bash -n wccf-1011.sh || return 1
   grep -q -- '--edition 2010-11 all' wccf-1011.sh || { echo "FAIL wccf-1011.sh does not run forza-server all"; return 1; }
   sudo -u wccf python3 -I smoke.py "$K/forza-server" "$K/projector_relay.py"
 }
@@ -76,12 +81,17 @@ apply)
   gate || { for f in $FILES; do rm -f "$(dst "$f").new"; done; echo "STOP: gate (nothing changed)"; exit 1; }  # the trial took a while
   echo "$TAG" > "$LAST"
   # stop before the install: ExecStop runs the wccf-1011.sh on disk, and only the old one knows its services' pid files
+  # a dropped ssh, Ctrl-C or a failed mv from here on still starts the unit (with whatever files are in place)
+  trap 'systemctl is-active -q wccf-1011 || systemctl start wccf-1011' EXIT; trap 'exit 1' HUP INT TERM
   systemctl stop wccf-1011 || { echo "STOP: systemctl stop failed, nothing installed: systemctl status wccf-1011"; exit 1; }
   for f in $FILES; do t=$(dst "$f"); mv -f "$t.new" "$t"; done
   systemctl start wccf-1011 || echo "START FAILED"
+  trap - EXIT HUP INT TERM
   sleep 2
-  verify || echo "VERIFY FAILED - roll back: sudo sh $B/swap-1011.sh rollback"
-  echo "$(date '+%F %T') $(cat COMMIT) $(cut -c1-64 forza-server.sha256) backup $TAG" | tee -a "$LOG"
+  if verify; then r=$(sha256sum < "$D/forza-server" | cut -c1-64)
+  else r="VERIFY FAILED"; echo "VERIFY FAILED - roll back: sudo FORZA_HOME=$H sh $B/swap-1011.sh rollback"; fi
+  echo "$(date '+%F %T') $(cat COMMIT) $r backup $TAG" | tee -a "$LOG"
+  [ "$r" != "VERIFY FAILED" ]
   ;;
 verify) verify ;;
 rollback)
