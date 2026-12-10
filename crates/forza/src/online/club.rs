@@ -632,18 +632,19 @@ impl Store {
         tx.commit().map_err(db_err)
     }
 
-    /// Host start: drops every guest club a crash left behind; returns how many.
-    pub fn purge_guests(&mut self) -> rusqlite::Result<usize> {
-        let tx = self.0.transaction()?;
+    /// Host start: drops every guest club a crash left behind, each kept in `backups` first (#462); returns how many.
+    pub fn purge_guests(&mut self) -> Result<usize, String> {
+        let tx = self.0.transaction().map_err(db_err)?;
         let aimes: Vec<u32> = tx
-            .prepare("SELECT aime_id FROM guests")?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+            .prepare("SELECT aime_id FROM guests")
+            .and_then(|mut q| q.query_map([], |r| r.get(0))?.collect())
+            .map_err(db_err)?;
         for &a in &aimes {
-            delete(&tx, a)?;
+            set_aside(&tx, a, "purged")?;
+            delete(&tx, a).map_err(db_err)?;
         }
-        tx.execute("DELETE FROM guests", [])?;
-        tx.commit()?;
+        tx.execute("DELETE FROM guests", []).map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
         Ok(aimes.len())
     }
 

@@ -1405,7 +1405,10 @@ impl Run<'_> {
         // guests' clubs a crashed arcade left here (online::club): their players keep their home copies
         let store = self.kit.save().join("gamesvr");
         fs::create_dir_all(&store)?;
-        match gamesvr::Store::open(&store.join("gamesvr.db")).and_then(|mut s| s.purge_guests()) {
+        match gamesvr::Store::open(&store.join("gamesvr.db"))
+            .map_err(|e| e.to_string())
+            .and_then(|mut s| s.purge_guests())
+        {
             Ok(0) => {}
             Ok(n) => self.tell("  ", &Text::key("launcher.run_guests_dropped").arg("n", n)),
             Err(e) => self.tell("  ", &Text::key("launcher.run_guests_unchecked").arg("error", e)),

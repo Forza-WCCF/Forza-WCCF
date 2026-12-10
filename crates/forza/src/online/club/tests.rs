@@ -1422,3 +1422,19 @@ fn a_rejoin_takes_the_arcades_newer_copy_first() {
     let store = Store::open(&dir.join("gamesvr.db")).unwrap();
     assert_eq!(store.club(1).unwrap(), home_club);
 }
+
+/// #462: the host's start drops the guest copies a crash left behind only once each is in `backups`, as every
+/// other replace does.
+#[test]
+fn the_purge_keeps_guest_copies_in_backups() {
+    let d = tempfile::tempdir().unwrap();
+    let mut host = store_with(&d.path().join("host.db"), &club(OWN, &[(1, 1)]));
+    host.import_guest(&club(1, &[(1, 1), (2, 2)]), 50, 2, &token(CODE))
+        .unwrap();
+    assert_eq!(host.purge_guests().unwrap(), 1);
+    assert!(!has_rows(&host.0, 50).unwrap());
+    let kept = backups(d.path(), "purged-50");
+    assert_eq!(kept.len(), 1, "the guest's copy is in backups");
+    let copy: Club = serde_json::from_slice(&std::fs::read(&kept[0]).unwrap()).unwrap();
+    assert_eq!(copy.coaches.len(), 2, "with both clubs");
+}
