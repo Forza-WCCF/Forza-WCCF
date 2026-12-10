@@ -531,7 +531,7 @@ impl Store {
     /// A public server's desk beside its own game server (`forza-server all`): no host club to keep, so the
     /// brought club replaces whatever the server kept for the card (a copy that never went home, a club made
     /// there), and past [`MAX_PUBLIC_GUESTS`] the oldest guest copy whose card is not `playing` on the game server
-    /// makes room. Another token's copy is still refused.
+    /// makes room. Another token's copy is still refused, and so is its own token's while the card is `playing`.
     pub fn import_public(
         &mut self,
         club: &Club,
@@ -555,6 +555,10 @@ impl Store {
         let tx = self.0.transaction().map_err(db_err)?;
         match guest_token(&tx, aime).map_err(db_err)? {
             Some(t) if t != token => return Err(ANOTHER.into()),
+            // a second PC with the same card would swap out the copy the first one plays (#462)
+            Some(_) if public.is_some_and(|playing| playing(aime)) => {
+                return Err("this card is playing on this server now".into());
+            }
             // a rejoin: the arcade's copy may be newer than the home club brought again (a Launcher killed mid-run)
             Some(_) => set_aside(&tx, aime, "rejoined")?,
             None => {

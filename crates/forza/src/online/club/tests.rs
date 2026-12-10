@@ -1438,3 +1438,22 @@ fn the_purge_keeps_guest_copies_in_backups() {
     let copy: Club = serde_json::from_slice(&std::fs::read(&kept[0]).unwrap()).unwrap();
     assert_eq!(copy.coaches.len(), 2, "with both clubs");
 }
+
+/// #462: on a public server a second PC with the same card (the same token) cannot swap out the copy the first PC
+/// plays; once that card is off the game server, the same-token bring replaces it as a rejoin.
+#[test]
+fn a_public_server_keeps_a_copy_in_play_from_its_own_token() {
+    let d = tempfile::tempdir().unwrap();
+    let mut srv = store_with(&d.path().join("srv.db"), &club(7, &[(1, 1)]));
+    let a = token(CODE);
+    srv.import_public(&club(1, &[(1, 1), (2, 2)]), 50, 1, &a, &|_| false)
+        .unwrap();
+    let why = srv
+        .import_public(&club(1, &[(1, 1)]), 50, 1, &a, &|aime| aime == 50)
+        .unwrap_err();
+    assert!(why.contains("playing"), "{why}");
+    assert_eq!(srv.guest_club(50, &a).unwrap().coaches.len(), 2, "kept");
+    srv.import_public(&club(1, &[(1, 1)]), 50, 1, &a, &|_| false)
+        .unwrap();
+    assert_eq!(srv.guest_club(50, &a).unwrap().coaches.len(), 1);
+}
