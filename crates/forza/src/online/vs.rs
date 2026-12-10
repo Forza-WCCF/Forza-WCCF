@@ -318,8 +318,9 @@ impl Matcher {
         }
         l.capable.insert(ip, now);
         l.peers.insert(id, (ip, now));
-        // vslink registers a seat's token once per run: its hellos keep the registration (room, engine) alive
-        for (_, at, _) in l.ids.values_mut().filter(|(r, ..)| *r == id) {
+        // vslink registers a seat's token once per run: its hellos keep the registration (room, engine) alive; one
+        // made from an address the PC no longer has ends with the TTL
+        for (_, at, _) in l.ids.values_mut().filter(|(r, _, a)| *r == id && *a == ip) {
             *at = now;
         }
         match dmath.filter(|d| !d.is_empty()) {
@@ -359,19 +360,25 @@ impl Matcher {
         l.capable.contains_key(&ip)
     }
 
-    /// A 902 from `peer`: token (ip in memory order, port) -> EndpointId. First wins until the TTL; false on a
-    /// collision, or a new token while [`MAX_LINKS`] are kept or `peer` holds [`MAX_LINKS_PER_PEER`].
+    /// A 902 from `peer`: token (ip in memory order, port) -> EndpointId. First wins until the TTL; false only on a
+    /// collision. A new token replaces the id's earlier one for the same seat from `peer` (the port is the seat: each
+    /// vslink run mints a new token, and the id's hellos would keep the dead one alive). While [`MAX_LINKS`] are kept
+    /// or `peer` holds [`MAX_LINKS_PER_PEER`], a new token is answered true but not kept: vslink (0.7.6 too) reads
+    /// false as a collision and retries at once without end; unkept, the seat plays as a PC without vslink.
     pub fn register(&self, peer: IpAddr, ip: u32, port: u16, id: [u8; 32], now: Instant) -> bool {
         let mut l = self.links();
-        l.ids
-            .retain(|_, (_, t, _)| now.duration_since(*t) < LINK_TTL);
-        if !l.ids.contains_key(&(ip, port))
-            && (l.ids.len() >= MAX_LINKS
-                || l.ids.values().filter(|(.., p)| *p == peer).count() >= MAX_LINKS_PER_PEER)
-        {
-            return false;
+        l.ids.retain(|&(_, p), (r, t, a)| {
+            now.duration_since(*t) < LINK_TTL && !(p == port && *r == id && *a == peer)
+        });
+        if let Some((r, ..)) = l.ids.get(&(ip, port)) {
+            return *r == id;
         }
-        l.ids.entry((ip, port)).or_insert((id, now, peer)).0 == id
+        if l.ids.len() < MAX_LINKS
+            && l.ids.values().filter(|(.., p)| *p == peer).count() < MAX_LINKS_PER_PEER
+        {
+            l.ids.insert((ip, port), (id, now, peer));
+        }
+        true
     }
 
     /// A 904: once the entry holding this token is paired, the opponent's token (ip, port) and EndpointId (zeros if
@@ -740,9 +747,10 @@ mod tests {
         assert!(m.capable(ip(5), t) && !m.capable(ip(4999), t));
         assert!(m.register(ip(5), 5, 1, id(5), t), "a known token");
         assert!(
-            !m.register(ip(4999), 4999, 1, id(4999), t),
-            "a new one while full"
+            m.register(ip(4999), 4999, 1, id(4999), t),
+            "a new one while full: true, or vslink retries at once"
         );
+        assert!(!m.links().ids.contains_key(&(4999, 1)), "and not kept");
         let later = t + LINK_TTL;
         m.hello(ip(6000), id(6000), None, None, later);
         assert!(m.capable(ip(6000), later), "expired places are free again");
@@ -783,8 +791,12 @@ mod tests {
         );
         drop(l);
         for n in 0..5000 {
-            m.register(flood, n, 1, id(n), t);
+            assert!(m.register(flood, n, 1, id(n), t), "full: true, not kept");
         }
+        assert_eq!(
+            m.links().ids.values().filter(|(.., p)| *p == flood).count(),
+            MAX_LINKS_PER_PEER
+        );
         assert!(
             m.register(honest, 9999, 1, id(1), t),
             "a token from another address"
@@ -797,6 +809,39 @@ mod tests {
         assert_eq!(
             m.hello(IpAddr::from([10, 0, 0, 3]), id(3), None, None, t),
             None
+        );
+    }
+
+    /// vslink keeps its EndpointId across runs and mints a new token per seat each run, and its hellos refresh the
+    /// id's tokens: 100 runs of one PC keep one token per seat, each run's token registers, and the old token from
+    /// an address the PC left is not refreshed.
+    #[test]
+    fn a_pc_restarting_vslink_keeps_one_token_per_seat() {
+        let m = Matcher::default();
+        let t = Instant::now();
+        let (pc, id) = (IpAddr::from([10, 0, 0, 1]), [7u8; 32]);
+        for run in 0..100u32 {
+            m.hello(pc, id, None, None, t);
+            for seat in 0..2 {
+                assert!(m.register(pc, run, 20_000 + seat, id, t), "run {run}");
+            }
+        }
+        let tokens = |m: &Matcher| m.links().ids.keys().copied().collect::<Vec<_>>();
+        let mut have = tokens(&m);
+        have.sort();
+        assert_eq!(have, [(99, 20_000), (99, 20_001)]);
+        // a new address: its run's token is kept beside the old one, and only the new address's hellos keep theirs
+        let moved = IpAddr::from([10, 0, 0, 2]);
+        m.hello(moved, id, None, None, t);
+        assert!(m.register(moved, 500, 20_000, id, t));
+        let later = t + LINK_TTL / 2 + Duration::from_secs(1);
+        m.hello(moved, id, None, None, later);
+        m.register(moved, 501, 20_001, id, later + LINK_TTL / 2);
+        assert_eq!(
+            tokens(&m).len(),
+            2,
+            "the old address's tokens ended: {:?}",
+            tokens(&m)
         );
     }
 

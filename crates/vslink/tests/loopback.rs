@@ -380,3 +380,41 @@ fn direct() {
 fn relay_forced() {
     run("relay", (3, 4), true);
 }
+
+/// A gmsvr whose registrations from this address are full (64 tokens) still lets a vslink register: the vslink
+/// code here is unchanged since 0.7.6, which reads a refused 902 as a collision and retried without end, so its
+/// probe never got an echo.
+#[test]
+fn a_full_gmsvr_still_answers_the_probe() {
+    let _ports = game_ports_lock();
+    let dir = std::env::temp_dir().join(format!("vslink_loopback_full_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (relay, _url, _server) = rt.block_on(iroh::test_utils::run_relay_server()).unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gm = l.local_addr().unwrap();
+    let opts = gamesvr::Options {
+        vs: Some(VsConfig {
+            public_ip: Ipv4Addr::new(9, 9, 9, 9),
+            reflect_port: 1,
+            vslink_port: 20090,
+        }),
+        dump: false,
+        ..Default::default()
+    };
+    let _gmsvr = gamesvr::spawn_opts(l, dir.join("gmsvr"), Arc::new(|_| {}), opts).unwrap();
+    let mut c = TcpStream::connect(gm).unwrap();
+    for n in 0..64u32 {
+        let mut p = [0u8; 40];
+        le(&mut p, 0, 0x0A00_007F + (n << 8));
+        p[4..6].copy_from_slice(&20_000u16.to_le_bytes());
+        le(&mut p, 8, n + 1);
+        assert_eq!(word(&ask(&mut c, 902, &p), 4), 1, "token {n}");
+    }
+    let mut a = Pc::new("full", 5, gm, &relay, false, &dir);
+    a.login_and_probe();
+    assert!(!a.logged("taken, drawing another"));
+    drop(a);
+    let _ = std::fs::remove_dir_all(&dir);
+}
