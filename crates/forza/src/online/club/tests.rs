@@ -759,6 +759,7 @@ fn a_trip_over_the_desk() {
             .bring(log.clone())
             .err()
             .unwrap()
+            .to_string()
             .contains("seat 3 is not taken")
     );
     assert!(!out_file(&dir).exists());
@@ -964,7 +965,10 @@ fn the_arcades_own_club_survives_a_bring_and_a_restart() {
     let mut second = guest(at, &dir, 2);
     second.arcade_aime = OWN;
     let why = second.bring(Arc::new(|_: &str| {})).err().unwrap();
-    assert!(why.contains("own club"), "{why}");
+    assert!(
+        matches!(&why, NotIn::Home(w) if w.contains("own club")),
+        "{why}"
+    );
     assert!(!out_file(&dir).exists(), "not marked out");
     let mut host = Store::open(&host_db).unwrap();
     assert_eq!(host.purge_guests().unwrap(), 0);
@@ -1456,4 +1460,70 @@ fn a_public_server_keeps_a_copy_in_play_from_its_own_token() {
     srv.import_public(&club(1, &[(1, 1)]), 50, 1, &a, &|_| false)
         .unwrap();
     assert_eq!(srv.guest_club(50, &a).unwrap().coaches.len(), 1);
+}
+
+/// The desk at `desk` behind a link that loses the desk's first `lose` answers (a reset, the 30 s timeout): the
+/// request reaches the desk whole, its answer never comes back.
+fn lossy(desk: SocketAddr, lose: usize) -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = l.local_addr().unwrap();
+    thread::spawn(move || {
+        for (n, c) in l.incoming().enumerate() {
+            let c = c.unwrap();
+            let up = TcpStream::connect(desk).unwrap();
+            let (mut from, mut to) = (c.try_clone().unwrap(), up.try_clone().unwrap());
+            thread::spawn(move || {
+                let _ = io::copy(&mut from, &mut to);
+            });
+            if n < lose {
+                let _ = io::copy(&mut &up, &mut io::sink());
+            } else {
+                let _ = io::copy(&mut &up, &mut &c);
+            }
+            let _ = c.shutdown(std::net::Shutdown::Both);
+        }
+    });
+    at
+}
+
+/// #462: the host took the club but its answer was lost; the bring sends it once more (the same token's PUT
+/// replaces the copy), so the trip starts, marked out, and the club comes home at the end.
+#[test]
+fn a_lost_put_answer_is_sent_again() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("gamesvr");
+    std::fs::create_dir_all(&dir).unwrap();
+    drop(store_with(&dir.join("gamesvr.db"), &club(1, &[(1, 1)])));
+    let host_db = d.path().join("host.db");
+    drop(store_with(&host_db, &club(OWN, &[(1, 1)])));
+    let at = lossy(desk(host_db.clone()).0, 1);
+    let trip = guest(at, &dir, 2).bring(Arc::new(|_: &str| {})).unwrap();
+    assert!(out_file(&dir).exists(), "marked out");
+    let progress = trip.progress();
+    drop(trip);
+    assert!(progress.lock().unwrap().home, "home at the end");
+    assert!(!has_rows(&Store::open(&host_db).unwrap().0, 50).unwrap());
+}
+
+/// #462: every answer lost, the host holds the club with no marker here to bring it home: the bring says no game may
+/// start on it, and the next bring over a sound link replaces that copy and goes out as usual.
+#[test]
+fn a_club_the_arcade_may_hold_stops_the_start() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("gamesvr");
+    std::fs::create_dir_all(&dir).unwrap();
+    drop(store_with(&dir.join("gamesvr.db"), &club(1, &[(1, 1)])));
+    let host_db = d.path().join("host.db");
+    drop(store_with(&host_db, &club(OWN, &[(1, 1)])));
+    let at = desk(host_db.clone()).0;
+    let why = guest(lossy(at, usize::MAX), &dir, 2)
+        .bring(Arc::new(|_: &str| {}))
+        .err()
+        .unwrap();
+    assert!(matches!(why, NotIn::Held(_)), "{why:?}");
+    assert!(!out_file(&dir).exists(), "not marked out");
+    assert!(has_rows(&Store::open(&host_db).unwrap().0, 50).unwrap());
+    let trip = guest(at, &dir, 2).bring(Arc::new(|_: &str| {})).unwrap();
+    assert!(out_file(&dir).exists());
+    drop(trip);
 }

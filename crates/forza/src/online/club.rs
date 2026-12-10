@@ -1460,6 +1460,24 @@ pub struct Guest {
     pub poll: Duration,
 }
 
+/// Why [`Guest::bring`] left the club home.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NotIn {
+    /// The arcade holds no copy under this card's token: the player plays with what the arcade has for the card.
+    Home(String),
+    /// The arcade may hold this card's club (an answer lost, a marker not written) and nothing here would bring it
+    /// home: no game may start on it (#462). The next bring's PUT replaces that copy.
+    Held(String),
+}
+
+impl std::fmt::Display for NotIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotIn::Home(why) | NotIn::Held(why) => f.write_str(why),
+        }
+    }
+}
+
 /// The club out in an arcade: pulls it home every [`POLL`] and once more when dropped (the run's end), then tells the
 /// host; the marker goes only after that last copy is home.
 pub struct Trip {
@@ -1476,17 +1494,28 @@ impl Trip {
 
 impl Guest {
     /// JOIN: backs the home club up, sends it, marks it out, and starts the copy-back. `Err`: the club stays home
-    /// (nothing marked), the player plays with what the arcade has for the card.
-    pub fn bring(self, log: Log) -> Result<Trip, String> {
-        std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
-        let store = Store::open(&self.dir.join("gamesvr.db")).map_err(db_err)?;
-        let club = store.club(self.home_aime).map_err(db_err)?;
-        let json = serde_json::to_vec(&club).map_err(|e| e.to_string())?;
+    /// (nothing marked); [`NotIn`] says whether a game may start.
+    pub fn bring(self, log: Log) -> Result<Trip, NotIn> {
+        std::fs::create_dir_all(&self.dir).map_err(|e| NotIn::Home(e.to_string()))?;
+        let store =
+            Store::open(&self.dir.join("gamesvr.db")).map_err(|e| NotIn::Home(db_err(e)))?;
+        let club = store
+            .club(self.home_aime)
+            .map_err(|e| NotIn::Home(db_err(e)))?;
+        let json = serde_json::to_vec(&club).map_err(|e| NotIn::Home(e.to_string()))?;
         let saved = backup(&self.dir, &format!("club-{}", self.home_aime), &json)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| NotIn::Home(e.to_string()))?;
         log(&format!("home club backed up: {}", saved.display()));
         log(&format!("club copy-in, home: {}", club.summary()));
-        let link = send(self.desk, self.seat, self.arcade_aime, &self.code, &club)?;
+        // a lost answer (a reset, the 30 s timeout) may leave the club taken: the same token's PUT replaces that copy
+        let put = || send(self.desk, self.seat, self.arcade_aime, &self.code, &club);
+        let link = match put().or_else(|e| {
+            log(&format!("club copy-in failed ({e}); sent once more"));
+            put()
+        }) {
+            Ok(link) => link,
+            Err(why) => return Err(self.not_in(why, &log)),
+        };
         let out = Out {
             arcade: self.arcade.clone(),
             since: now(),
@@ -1499,7 +1528,12 @@ impl Guest {
             back_stamp: String::new(),
             back: 0,
         };
-        self.mark(&out).map_err(|e| e.to_string())?;
+        if let Err(e) = self.mark(&out) {
+            log(&format!(
+                "club in the arcade, but not marked out ({e}): no game starts on it"
+            ));
+            return Err(NotIn::Held(format!("club_out.json: {e}")));
+        }
         log(&format!(
             "club in the arcade: {} clubs, Aime id {} at home, {} here",
             club.coaches.len(),
@@ -1513,7 +1547,7 @@ impl Guest {
         let thread = thread::Builder::new()
             .name("club-trip".into())
             .spawn(move || self.trip(out, store, &flag, &log, &p))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| NotIn::Home(e.to_string()))?;
         Ok(Trip {
             _handle: Handle::new(stop, thread),
             progress,
@@ -1549,8 +1583,8 @@ impl Guest {
         let (stamp, host) = match fetch(self.desk, self.arcade_aime, &self.code, "") {
             Ok(Some(got)) => got,
             Ok(None) => return Rejoin::Skip,
-            // the arcade restarted: its copy is gone, the bring makes a new one
-            Err(e) if e == NOT_BROUGHT => return Rejoin::Skip,
+            // the arcade restarted, or another token took the card there: its copy is gone, the bring makes a new one
+            Err(e) if e == NOT_BROUGHT || e == ANOTHER => return Rejoin::Skip,
             Err(e) => {
                 log(&format!("re-join: the arcade's copy not asked for ({e})"));
                 return Rejoin::Failed(e);
@@ -1588,6 +1622,26 @@ impl Guest {
             log(&format!("re-join: the marker stays ({e})"));
         }
         Rejoin::Pulled
+    }
+
+    /// After a PUT that failed twice: [`NotIn::Held`] when the arcade holds a copy under this card's token (the
+    /// answer lost, or a copy an earlier visit left there with no marker here) or cannot say.
+    fn not_in(&self, why: String, log: &Log) -> NotIn {
+        match fetch(self.desk, self.arcade_aime, &self.code, "") {
+            Err(e) if e == NOT_BROUGHT || e == ANOTHER => NotIn::Home(why),
+            Ok(_) => {
+                log(&format!(
+                    "club copy-in failed ({why}), and the arcade holds a copy: no game starts on it"
+                ));
+                NotIn::Held(why)
+            }
+            Err(e) => {
+                log(&format!(
+                    "club copy-in failed ({why}), and the arcade's copy could not be checked ({e})"
+                ));
+                NotIn::Held(why)
+            }
+        }
     }
 
     fn mark(&self, out: &Out) -> io::Result<()> {

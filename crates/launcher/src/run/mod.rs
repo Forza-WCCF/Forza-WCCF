@@ -573,12 +573,9 @@ fn settles_at_card_steps(mode: &Mode, club_on: bool) -> bool {
 }
 
 /// #437, before a bring: a re-join of the arcade the club is still out in takes its newer copy home, then a club left
-/// out is settled. -> the guest to bring and what to tell. `Err` (no card, a re-join that could not ask): the marker
-/// stays for the next start, as a bring would send the older home club over the arcade's copy.
-fn before_bring(guest: Option<club::Guest>, dir: &Path, log: &Log) -> Result<(club::Guest, Vec<Text>), Text> {
-    let Some(guest) = guest else {
-        return Err(Text::key("launcher.run_no_card"));
-    };
+/// out is settled. -> what to tell. `Err` (a re-join that could not ask): the marker stays for the next start, as a
+/// bring would send the older home club over the arcade's copy, and the game does not start on that copy (#462).
+fn before_bring(guest: &club::Guest, dir: &Path, log: &Log) -> Result<Vec<Text>, Text> {
     let mut said = Vec::new();
     match guest.rejoin(log) {
         club::Rejoin::Pulled => said.push(Text::key("launcher.club_rejoin")),
@@ -586,7 +583,7 @@ fn before_bring(guest: Option<club::Guest>, dir: &Path, log: &Log) -> Result<(cl
         club::Rejoin::Failed(why) => return Err(Text::key("launcher.club_rejoin_failed").arg("error", why)),
     }
     said.extend(leftover_note(dir));
-    Ok((guest, said))
+    Ok(said)
 }
 
 fn file_log(path: PathBuf) -> Log {
@@ -857,7 +854,7 @@ mod tests {
         assert!(!settles_at_card_steps(&Mode::Vs(String::new()), false));
     }
 
-    /// #437: no card, or an arcade that does not answer the re-join, leaves the marker for the next try; a bring then
+    /// #437: an arcade that does not answer the re-join leaves the marker for the next try; a bring then
     /// would send the older home club over the arcade's copy (a newer one would be set aside there).
     #[test]
     fn a_bring_keeps_the_marker_until_the_rejoin_could_ask() {
@@ -879,8 +876,6 @@ mod tests {
         let marker = dir.join("club_out.json");
         fs::write(&marker, serde_json::to_vec(&out).unwrap()).unwrap();
         let log: super::Log = std::sync::Arc::new(|_: &str| {});
-        assert!(super::before_bring(None, &dir, &log).is_err());
-        assert!(marker.exists(), "no card: the marker stays");
         // a port nothing listens on
         let desk = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -896,7 +891,7 @@ mod tests {
             arcade: "test arcade".into(),
             poll: forza::online::club::POLL,
         };
-        assert!(super::before_bring(Some(guest), &dir, &log).is_err());
+        assert!(super::before_bring(&guest, &dir, &log).is_err());
         assert!(marker.exists(), "the arcade did not answer: the marker stays");
     }
 

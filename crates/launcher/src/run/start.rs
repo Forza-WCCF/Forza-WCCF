@@ -776,7 +776,7 @@ impl Run<'_> {
             if self.edition == Edition::E1718 && !self.own_store {
                 self.club = None; // a trip of an earlier start comes home first
                 self.visit.club = None; // and its progress is not this start's
-                if let Err(why) = self.bring_club(addr(&ip, desk), seat, &entry) {
+                if let Err(why) = self.bring_club(addr(&ip, desk), seat, &entry).map_err(Failed)? {
                     self.tell(
                         "  ",
                         &Text::key("launcher.run_with_why")
@@ -1373,6 +1373,7 @@ impl Run<'_> {
                 self.club = None;
                 self.visit.club = None;
                 self.bring_club(choices::resolve(&server, self.p.seat_port), 1, &server)
+                    .and_then(|r| r)
                     .map_err(|why| Failed(Text::key("launcher.run_vs_club_refused").part("why", why)))?;
             } else {
                 self.club_leftover(&self.kit.save().join("gamesvr"));
@@ -1433,9 +1434,10 @@ impl Run<'_> {
     }
 
     /// 2017-18 arcade guest, or online on a server's own arcade: the home club comes along to the desk at `desk`
-    /// (online::club), under the card's home Aime id (an older card's integer id) here and its hash there. `Err`: why
-    /// it stayed home.
-    fn bring_club(&mut self, desk: Option<SocketAddr>, seat: u8, arcade: &str) -> Result<(), Text> {
+    /// (online::club), under the card's home Aime id (an older card's integer id) here and its hash there. `Ok(Err)`:
+    /// why it stayed home, and the game may start; `Err`: the game may not (#462: a re-join that could not ask, or a
+    /// club the arcade may hold that nothing here brings home).
+    fn bring_club(&mut self, desk: Option<SocketAddr>, seat: u8, arcade: &str) -> Result<Result<(), Text>, Text> {
         let save = self.kit.save();
         let dir = save.join("gamesvr");
         // a first run: the card the reader will read, made now so its club (none yet) comes along too
@@ -1461,16 +1463,20 @@ impl Run<'_> {
             _ => None,
         };
         let log = file_log(self.logs().join("club_trip.txt"));
-        let (guest, said) = before_bring(guest, &dir, &log)?;
+        let Some(guest) = guest else {
+            return Ok(Err(Text::key("launcher.run_no_card")));
+        };
+        let said = before_bring(&guest, &dir, &log)?;
         said.iter().for_each(|t| self.tell("  ", t));
         match guest.bring(log) {
             Ok(trip) => {
                 self.visit.club = Some(trip.progress());
                 self.club = Some(trip);
                 self.tell("  ", &Text::key(rules::club_in_key(&self.mode)));
-                Ok(())
+                Ok(Ok(()))
             }
-            Err(why) => Err(Text::Raw(why)),
+            Err(club::NotIn::Home(why)) => Ok(Err(Text::Raw(why))),
+            Err(club::NotIn::Held(why)) => Err(Text::key("launcher.club_held").arg("error", why)),
         }
     }
 
