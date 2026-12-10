@@ -1463,13 +1463,16 @@ fn a_public_server_keeps_a_copy_in_play_from_its_own_token() {
 }
 
 /// The desk at `desk` behind a link that loses the desk's first `lose` answers (a reset, the 30 s timeout): the
-/// request reaches the desk whole, its answer never comes back.
-fn lossy(desk: SocketAddr, lose: usize) -> SocketAddr {
+/// request reaches the desk whole (`reach`; else it hangs up on the request unread), its answer never comes back.
+fn lossy(desk: SocketAddr, lose: usize, reach: bool) -> SocketAddr {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = l.local_addr().unwrap();
     thread::spawn(move || {
         for (n, c) in l.incoming().enumerate() {
             let c = c.unwrap();
+            if n < lose && !reach {
+                continue;
+            }
             let up = TcpStream::connect(desk).unwrap();
             let (mut from, mut to) = (c.try_clone().unwrap(), up.try_clone().unwrap());
             thread::spawn(move || {
@@ -1496,9 +1499,11 @@ fn a_lost_put_answer_is_sent_again() {
     drop(store_with(&dir.join("gamesvr.db"), &club(1, &[(1, 1)])));
     let host_db = d.path().join("host.db");
     drop(store_with(&host_db, &club(OWN, &[(1, 1)])));
-    let at = lossy(desk(host_db.clone()).0, 1);
+    let at = lossy(desk(host_db.clone()).0, 1, true);
     let trip = guest(at, &dir, 2).bring(Arc::new(|_: &str| {})).unwrap();
     assert!(out_file(&dir).exists(), "marked out");
+    // the host took the first PUT: the second replaced it
+    assert_eq!(backups(d.path(), "rejoined-50").len(), 1);
     let progress = trip.progress();
     drop(trip);
     assert!(progress.lock().unwrap().home, "home at the end");
@@ -1516,7 +1521,7 @@ fn a_club_the_arcade_may_hold_stops_the_start() {
     let host_db = d.path().join("host.db");
     drop(store_with(&host_db, &club(OWN, &[(1, 1)])));
     let at = desk(host_db.clone()).0;
-    let why = guest(lossy(at, usize::MAX), &dir, 2)
+    let why = guest(lossy(at, usize::MAX, true), &dir, 2)
         .bring(Arc::new(|_: &str| {}))
         .err()
         .unwrap();
@@ -1526,4 +1531,81 @@ fn a_club_the_arcade_may_hold_stops_the_start() {
     let trip = guest(at, &dir, 2).bring(Arc::new(|_: &str| {})).unwrap();
     assert!(out_file(&dir).exists());
     drop(trip);
+}
+
+/// #462 review: neither PUT answered, and the GET finds no copy because the PUT is still on its way (read slowly, or
+/// sent to a desk that takes a late PUT): only an OK settles a lost PUT, so no game may start.
+#[test]
+fn an_unanswered_put_stops_the_start_though_the_arcade_shows_no_copy() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("gamesvr");
+    std::fs::create_dir_all(&dir).unwrap();
+    drop(store_with(&dir.join("gamesvr.db"), &club(1, &[(1, 1)])));
+    let host_db = d.path().join("host.db");
+    drop(store_with(&host_db, &club(OWN, &[(1, 1)])));
+    let why = guest(lossy(desk(host_db).0, 2, false), &dir, 2)
+        .bring(Arc::new(|_: &str| {}))
+        .err()
+        .unwrap();
+    assert!(matches!(why, NotIn::Held(_)), "{why:?}");
+    assert!(!out_file(&dir).exists(), "not marked out");
+}
+
+/// #462 review: a PUT whose upload is still being read when the guest asks for the card again (its answer given up
+/// on) is not taken after that ask: the GET's "no copy" holds, and nothing lands on the host with no marker.
+#[test]
+fn a_put_read_after_a_newer_ask_of_its_card_is_not_taken() {
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("host.db");
+    drop(store_with(&db, &club(OWN, &[(1, 1)])));
+    let json = serde_json::to_vec(&club(1, &[(1, 1)])).unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let (mut s, _) = l.accept().unwrap();
+    let head = format!("CLUB PUT 2 50 {} {}", token(CODE), json.len());
+    let put_db = db.clone();
+    let put = thread::spawn(move || {
+        serve(
+            &put_db,
+            &head,
+            Vec::new(),
+            &mut s,
+            &|seat| seat == 2,
+            &|_| false,
+            None,
+        )
+    });
+    // serve takes its place in line before it reads the upload
+    thread::sleep(Duration::from_millis(500));
+    let got = fetch(desk(db.clone()).0, 50, CODE, "");
+    assert_eq!(got.err().as_deref(), Some(NOT_BROUGHT));
+    c.write_all(&json).unwrap();
+    let said = put.join().unwrap().unwrap();
+    assert!(said.starts_with("club refused"), "{said}");
+    assert!(!has_rows(&Store::open(&db).unwrap().0, 50).unwrap());
+}
+
+/// A desk with no club store can hold no club: its refusal leaves the club home and the game starts.
+#[test]
+fn a_desk_with_no_club_store_lets_the_game_start() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("gamesvr");
+    std::fs::create_dir_all(&dir).unwrap();
+    drop(store_with(&dir.join("gamesvr.db"), &club(1, &[(1, 1)])));
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = l.local_addr().unwrap();
+    thread::spawn(move || {
+        for c in l.incoming() {
+            let mut c = c.unwrap();
+            let _ = c.write_all(b"NO no club store here\n");
+            let _ = c.shutdown(std::net::Shutdown::Write);
+            let _ = c.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = io::copy(&mut (&c).take(MAX_BYTES as u64), &mut io::sink());
+        }
+    });
+    let why = guest(at, &dir, 2)
+        .bring(Arc::new(|_: &str| {}))
+        .err()
+        .unwrap();
+    assert_eq!(why, NotIn::Home("no club store here".into()));
 }
