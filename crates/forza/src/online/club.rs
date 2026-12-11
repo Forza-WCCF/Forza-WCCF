@@ -1544,18 +1544,9 @@ impl Guest {
             .map_err(|e| NotIn::Home(e.to_string()))?;
         log(&format!("home club backed up: {}", saved.display()));
         log(&format!("club copy-in, home: {}", club.summary()));
-        // a lost answer (a reset, the 30 s timeout) may leave the club taken: the same token's PUT replaces that copy,
-        // and the desk takes no older PUT of the card after it
-        let put = || send(self.desk, self.seat, self.arcade_aime, &self.code, &club);
-        let link = match put() {
-            Err(NotIn::Held(e)) => {
-                log(&format!("club copy-in failed ({e}); sent once more"));
-                // only an OK settles a lost PUT: a desk from before that rule may still take it, with no marker here
-                put().map_err(|e| NotIn::Held(e.to_string()))
-            }
-            first => first,
-        };
-        let link = match link {
+        // sent once: a lost answer (a reset, the 30 s timeout) may leave the club taken, and a second PUT's OK is not
+        // final while the desk may still take the first after it; the next start's same-token PUT replaces that copy
+        let link = match send(self.desk, self.seat, self.arcade_aime, &self.code, &club) {
             Ok(link) => link,
             Err(NotIn::Held(why)) => {
                 log(&format!(

@@ -1489,25 +1489,37 @@ fn lossy(desk: SocketAddr, lose: usize, reach: bool) -> SocketAddr {
     at
 }
 
-/// #462: the host took the club but its answer was lost; the bring sends it once more (the same token's PUT
-/// replaces the copy), so the trip starts, marked out, and the club comes home at the end.
+/// #462 review 2: the host took the club but its answer was lost. A second PUT's OK would be trusted against a desk
+/// that may still take the first one after it (an older desk, or the first PUT's line arriving late), so the bring
+/// sends once and says no game may start; the next bring's same-token PUT replaces that copy and goes out.
 #[test]
-fn a_lost_put_answer_is_sent_again() {
+fn a_lost_put_answer_stops_the_start() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path().join("gamesvr");
     std::fs::create_dir_all(&dir).unwrap();
     drop(store_with(&dir.join("gamesvr.db"), &club(1, &[(1, 1)])));
     let host_db = d.path().join("host.db");
     drop(store_with(&host_db, &club(OWN, &[(1, 1)])));
-    let at = lossy(desk(host_db.clone()).0, 1, true);
+    let at = desk(host_db.clone()).0;
+    let why = guest(lossy(at, 1, true), &dir, 2)
+        .bring(Arc::new(|_: &str| {}))
+        .err()
+        .unwrap();
+    assert!(matches!(why, NotIn::Held(_)), "{why:?}");
+    assert!(!out_file(&dir).exists(), "not marked out");
+    // the host took the first PUT and no second one
+    assert!(has_rows(&Store::open(&host_db).unwrap().0, 50).unwrap());
+    assert!(backups(d.path(), "rejoined-50").is_empty(), "no second PUT");
     let trip = guest(at, &dir, 2).bring(Arc::new(|_: &str| {})).unwrap();
     assert!(out_file(&dir).exists(), "marked out");
-    // the host took the first PUT: the second replaced it
-    assert_eq!(backups(d.path(), "rejoined-50").len(), 1);
+    assert_eq!(
+        backups(d.path(), "rejoined-50").len(),
+        1,
+        "the next bring replaced it"
+    );
     let progress = trip.progress();
     drop(trip);
     assert!(progress.lock().unwrap().home, "home at the end");
-    assert!(!has_rows(&Store::open(&host_db).unwrap().0, 50).unwrap());
 }
 
 /// #462: every answer lost, the host holds the club with no marker here to bring it home: the bring says no game may
@@ -1533,8 +1545,8 @@ fn a_club_the_arcade_may_hold_stops_the_start() {
     drop(trip);
 }
 
-/// #462 review: neither PUT answered, and the GET finds no copy because the PUT is still on its way (read slowly, or
-/// sent to a desk that takes a late PUT): only an OK settles a lost PUT, so no game may start.
+/// #462 review: the PUT unanswered, and the GET finds no copy because the PUT is still on its way (read slowly, or
+/// sent to a desk that takes a late PUT): only an OK settles a PUT, so no game may start.
 #[test]
 fn an_unanswered_put_stops_the_start_though_the_arcade_shows_no_copy() {
     let d = tempfile::tempdir().unwrap();
@@ -1543,7 +1555,7 @@ fn an_unanswered_put_stops_the_start_though_the_arcade_shows_no_copy() {
     drop(store_with(&dir.join("gamesvr.db"), &club(1, &[(1, 1)])));
     let host_db = d.path().join("host.db");
     drop(store_with(&host_db, &club(OWN, &[(1, 1)])));
-    let why = guest(lossy(desk(host_db).0, 2, false), &dir, 2)
+    let why = guest(lossy(desk(host_db).0, 1, false), &dir, 2)
         .bring(Arc::new(|_: &str| {}))
         .err()
         .unwrap();
