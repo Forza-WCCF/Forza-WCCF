@@ -677,8 +677,73 @@ impl Scrub {
                 });
             }
         }
+        if self.folders {
+            data = blank_user_folders(data);
+        }
         data
     }
+}
+
+/// [`user_folders`] for a binary file: the NAME of every `X:\Users\NAME` turned into as many underscores, in 8-bit
+/// text and in UTF-16LE. It takes the 8.3 short name Windows writes in `TEMP` for a long or spaced folder
+/// (`ABCDEF~1`, #488), which no name of [`Scrub`] matches.
+fn blank_user_folders(mut data: Vec<u8>) -> Vec<u8> {
+    for w in [1, 2] {
+        let mut i = 0;
+        while i < data.len() {
+            match folder_name(&data, i, w) {
+                Some((a, b)) => {
+                    data[a..b].fill(b'_');
+                    i = b;
+                }
+                None => i += 1,
+            }
+        }
+    }
+    data
+}
+
+/// The bytes of NAME when an `X:\Users\NAME` starts at `i` in units of `w` bytes (1, or 2 for UTF-16LE); NAME ends
+/// as in [`user_folders`], or after 255 units (a folder name's limit).
+fn folder_name(d: &[u8], i: usize, w: usize) -> Option<(usize, usize)> {
+    let at = |k: usize| -> Option<u16> {
+        let b = d.get(i + k * w..i + k * w + w)?;
+        Some(if w == 1 {
+            b[0].into()
+        } else {
+            u16::from_le_bytes([b[0], b[1]])
+        })
+    };
+    let ascii = |k: usize| {
+        at(k)
+            .and_then(|u| u8::try_from(u).ok())
+            .filter(u8::is_ascii)
+    };
+    let seps = |k: usize| {
+        (k..)
+            .take_while(|&j| matches!(ascii(j), Some(b'\\' | b'/')))
+            .count()
+    };
+    if !ascii(0).is_some_and(|c| c.is_ascii_alphabetic()) || ascii(1) != Some(b':') {
+        return None;
+    }
+    let a = seps(2);
+    let u = 2 + a;
+    if a == 0 || !(0..5).all(|j| ascii(u + j).map(|c| c.to_ascii_lowercase()) == Some(b"users"[j]))
+    {
+        return None;
+    }
+    let b = seps(u + 5);
+    let name = u + 5 + b;
+    let end = name
+        + (name..name + 255)
+            .take_while(|&k| {
+                at(k).is_some_and(|c| {
+                    c >= 0x20 && !ascii(k).is_some_and(|c| b"\\/\"'<>|:*?".contains(&c))
+                })
+            })
+            .count();
+    (b > 0 && end > name && ascii(name) != Some(b' ')).then_some((i + name * w, i + end * w))
 }
 
 /// What ends a match: anything (a name may sit inside a word), a byte that is not a letter or digit (a whole word),
@@ -1635,6 +1700,30 @@ mod tests {
                 assert!(holds(&dump, name, enc) && !holds(&out, name, enc), "{name}");
             }
         }
+    }
+
+    /// #488: a long or spaced user folder's 8.3 short name (`TEMP=C:\Users\ABCDEF~1\...`) leaves a dump in UTF-16
+    /// and 8-bit text, and so does any other user's folder; the length stays and the rest of the path too.
+    #[test]
+    fn a_short_user_folder_name_leaves_a_dump() {
+        let scrub = Scrub {
+            home: r"C:\Users\Abcdef Ghijkl".into(),
+            user: "Abcdef Ghijkl".into(),
+            pc: "DESKTOP-1".into(),
+            folders: true,
+        };
+        let text = "TEMP=C:\\Users\\ABCDEF~1\\AppData\\Local\\Temp\0d:/users/Other.Pc/x\0";
+        let dump = [utf8(text), utf16(text)].map(Option::unwrap).concat();
+        let out = scrub.blank(dump.clone());
+        assert_eq!(out.len(), dump.len());
+        let encs: [Enc; 2] = [utf8, utf16];
+        for enc in encs {
+            for name in ["ABCDEF~1", "Other.Pc"] {
+                assert!(holds(&dump, name, enc) && !holds(&out, name, enc), "{name}");
+            }
+            assert!(holds(&out, "\\AppData\\Local\\Temp", enc) && holds(&out, "/x", enc));
+        }
+        assert!(out.starts_with(b"TEMP=C:\\Users\\________\\AppData"));
     }
 
     /// #382: a name shorter than a dump's minimum goes where it is a whole string, in each encoding.
