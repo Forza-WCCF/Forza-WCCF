@@ -1588,7 +1588,12 @@ fn a_put_read_after_a_newer_ask_of_its_card_is_not_taken() {
         )
     });
     // serve takes its place in line before it reads the upload
-    thread::sleep(Duration::from_millis(500));
+    for _ in 0..5000 {
+        if NEWEST.lock().unwrap().contains_key(&(db.clone(), 50)) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
     let got = fetch(desk(db.clone()).0, 50, CODE, "");
     assert_eq!(got.err().as_deref(), Some(NOT_BROUGHT));
     c.write_all(&json).unwrap();
