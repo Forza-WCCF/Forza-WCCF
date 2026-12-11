@@ -514,15 +514,24 @@ fn holds_none(e: &str) -> bool {
 
 /// The newest request per store and Aime id: a PUT is taken only while it is the newest, so one whose answer the
 /// guest gave up on cannot land after the guest's next PUT or GET of that card (#462).
-static NEWEST: Mutex<BTreeMap<(PathBuf, u32), u64>> = Mutex::new(BTreeMap::new());
+static NEWEST: Mutex<BTreeMap<(PathBuf, u32), (u64, Instant)>> = Mutex::new(BTreeMap::new());
 static TICKETS: AtomicU64 = AtomicU64::new(0);
 
 /// Puts a request for `key` last in line: it is the newest until another request of that card comes.
 fn ticket(key: &(PathBuf, u32)) -> u64 {
+    ticket_at(key, Instant::now())
+}
+
+/// [`ticket`] taken at `now` (a test seam for the age prune).
+fn ticket_at(key: &(PathBuf, u32), now: Instant) -> u64 {
     let ticket = TICKETS.fetch_add(1, Ordering::Relaxed);
-    // never cleared: a live PUT's place must outlast any number of other cards, at one small entry per card
     let mut newest = NEWEST.lock().unwrap_or_else(PoisonError::into_inner);
-    newest.insert(key.clone(), ticket);
+    // bounded against a flood of card ids: past the cap only entries older than any live PUT go (its body read
+    // stops at 60 s, `read_body`), so a live PUT keeps its place however many other cards come
+    if newest.len() >= 4096 {
+        newest.retain(|_, (_, at)| now.saturating_duration_since(*at) < Duration::from_secs(180));
+    }
+    newest.insert(key.clone(), (ticket, now));
     ticket
 }
 
@@ -840,7 +849,7 @@ pub fn serve(
             };
             // held to the commit: no newer request of the card is let in between the check and the commit
             let newest = NEWEST.lock().unwrap_or_else(PoisonError::into_inner);
-            let imported = if newest.get(&key) != Some(&ticket) {
+            let imported = if newest.get(&key).map(|e| e.0) != Some(ticket) {
                 Err("a newer request for this card came while this one was read".to_owned())
             } else if let Some(playing) = public {
                 store.import_public(&club, aime, seat, &token, playing)

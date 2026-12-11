@@ -1612,7 +1612,29 @@ fn a_ticket_outlives_many_other_cards() {
     for aime in 1000..6000 {
         ticket(&(db.clone(), aime));
     }
-    assert_eq!(NEWEST.lock().unwrap().get(&(db, 50)), Some(&mine));
+    assert_eq!(
+        NEWEST.lock().unwrap().get(&(db, 50)).map(|e| e.0),
+        Some(mine)
+    );
+}
+
+/// A flood of cards cannot grow the ticket table without bound: past the cap, entries older than any live PUT go.
+#[test]
+fn old_tickets_go_once_the_table_is_full() {
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("host.db");
+    let young = (db.clone(), 50);
+    ticket(&young);
+    let old = Instant::now()
+        .checked_sub(Duration::from_secs(200))
+        .unwrap();
+    for aime in 1000..6000 {
+        ticket_at(&(db.clone(), aime), old);
+    }
+    ticket(&(db.clone(), 51));
+    let newest = NEWEST.lock().unwrap();
+    assert!(newest.contains_key(&young));
+    assert!((1000..6000).all(|aime| !newest.contains_key(&(db.clone(), aime))));
 }
 
 /// A desk with no club store can hold no club: its refusal leaves the club home and the game starts.
