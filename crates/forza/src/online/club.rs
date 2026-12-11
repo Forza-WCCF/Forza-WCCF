@@ -517,6 +517,15 @@ fn holds_none(e: &str) -> bool {
 static NEWEST: Mutex<BTreeMap<(PathBuf, u32), u64>> = Mutex::new(BTreeMap::new());
 static TICKETS: AtomicU64 = AtomicU64::new(0);
 
+/// Puts a request for `key` last in line: it is the newest until another request of that card comes.
+fn ticket(key: &(PathBuf, u32)) -> u64 {
+    let ticket = TICKETS.fetch_add(1, Ordering::Relaxed);
+    // never cleared: a live PUT's place must outlast any number of other cards, at one small entry per card
+    let mut newest = NEWEST.lock().unwrap_or_else(PoisonError::into_inner);
+    newest.insert(key.clone(), ticket);
+    ticket
+}
+
 /// The rows of `aime` the desk imported for the guest holding `token`; `Err` for any other Aime id or token.
 fn owned(db: &Connection, aime: u32, token: &str) -> Result<(), String> {
     match guest_token(db, aime).map_err(db_err)? {
@@ -793,16 +802,7 @@ pub fn serve(
     };
     let (Ask::Put { aime, .. } | Ask::Get { aime, .. } | Ask::Done { aime, .. }) = ask;
     let key = (db.to_path_buf(), aime);
-    let ticket = TICKETS.fetch_add(1, Ordering::Relaxed);
-    {
-        let mut newest = NEWEST.lock().unwrap_or_else(PoisonError::into_inner);
-        // shortcut: past 4096 cards all are forgotten (a PUT then in flight is refused and sent again), enough for
-        // any desk; a timed map if a public server ever sees that many cards within one upload's 60 s
-        if newest.len() >= 4096 {
-            newest.clear();
-        }
-        newest.insert(key.clone(), ticket);
-    }
+    let ticket = ticket(&key);
     let mut store = match Store::open(db) {
         Ok(s) => s,
         Err(e) => return no(conn, &format!("store: {e}")),

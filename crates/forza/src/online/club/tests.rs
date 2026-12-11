@@ -1597,6 +1597,19 @@ fn a_put_read_after_a_newer_ask_of_its_card_is_not_taken() {
     assert!(!has_rows(&Store::open(&db).unwrap().0, 50).unwrap());
 }
 
+/// #462 review 2: a card's place in line stays however many other cards come after it, so a PUT in flight is not
+/// refused for them.
+#[test]
+fn a_ticket_outlives_many_other_cards() {
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("host.db");
+    let mine = ticket(&(db.clone(), 50));
+    for aime in 1000..6000 {
+        ticket(&(db.clone(), aime));
+    }
+    assert_eq!(NEWEST.lock().unwrap().get(&(db, 50)), Some(&mine));
+}
+
 /// A desk with no club store can hold no club: its refusal leaves the club home and the game starts.
 #[test]
 fn a_desk_with_no_club_store_lets_the_game_start() {
