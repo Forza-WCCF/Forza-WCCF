@@ -7,7 +7,7 @@
 //! answered from a SQLite store, `<save_dir>/gamesvr.db`, by the recipe of docs/research/ONLINE-2017-18.md ("M1");
 //! every other message gets zeros. A request the store refuses (short, wrong revision, unknown ids) gets errCode 1.
 
-use super::club::team_tag;
+use super::club::{hide_guests, team_tag};
 use super::sessions::{Session, Sessions};
 use super::vs::{self, Matcher, VsConfig};
 use crate::service::{Handle, Log, accept_loop};
@@ -2120,6 +2120,17 @@ pub fn spawn_opts(
             Slot(&peers, peer.ip())
         };
         log(&format!("connected {peer}"));
+        // an arcade guest's Aime id never reaches the host's log (#488): the guests are read again at each request
+        let guests: Arc<Mutex<Vec<u32>>> = Arc::default();
+        let log: Log = {
+            let (log, guests) = (log.clone(), guests.clone());
+            Arc::new(move |l: &str| {
+                log(&hide_guests(
+                    l,
+                    &guests.lock().unwrap_or_else(PoisonError::into_inner),
+                ))
+            })
+        };
         let mut session: Session = sessions.open(peer, log.clone());
         // the header on the stack, one payload buffer per link (it grows to at most MAX_FRAME - 40 bytes)
         let (mut head, mut have) = ([0u8; 40], 0);
@@ -2182,6 +2193,13 @@ pub fn spawn_opts(
             if rate.1 > MAX_RATE {
                 std::thread::sleep(Duration::from_secs(1).saturating_sub(rate.0.elapsed()));
                 rate = (Instant::now(), 1);
+            }
+            let ids = store
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .guest_ids();
+            if let Ok(ids) = ids {
+                *guests.lock().unwrap_or_else(PoisonError::into_inner) = ids;
             }
             let (cmd, seq) = (
                 u16::from_le_bytes([head[8], head[9]]),

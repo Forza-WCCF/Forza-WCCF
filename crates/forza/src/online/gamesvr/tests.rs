@@ -2297,3 +2297,62 @@ fn the_store_is_capped_and_indexed() {
         .unwrap();
     assert!(plan.contains("INDEX"), "{plan}");
 }
+
+/// #488: an arcade guest's card in, as the host's game server logs it: its Aime id is a hash, in the request dump
+/// and in the session's lines alike; the host's own card stays readable.
+#[test]
+fn the_host_log_hides_an_arcade_guests_aime_id() {
+    use std::io::{Read, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let (guest, own) = (1_234_567_890u32, 1_111_111_111u32);
+    Store::open(&dir.path().join("gamesvr.db"))
+        .unwrap()
+        .0
+        .execute("INSERT INTO guests VALUES (?1, 't', 2, 0)", [guest])
+        .unwrap();
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log: Log = {
+        let lines = lines.clone();
+        Arc::new(move |l: &str| lines.lock().unwrap().push(l.to_owned()))
+    };
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let o = Options {
+        dump: false,
+        ..Options::default()
+    };
+    let _svc = spawn_opts(l, dir.path().into(), log, o).unwrap();
+    for aime in [guest, own] {
+        let mut c = std::net::TcpStream::connect(addr).unwrap();
+        let p = fixture(271, [aime, 0, 0]);
+        c.write_all(&[&header(271, 1, 0, p.len(), 1)[..], &p].concat())
+            .unwrap();
+        c.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut h = [0u8; 40];
+        c.read_exact(&mut h).unwrap();
+    }
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let text = loop {
+        let t = lines.lock().unwrap().join("\n");
+        if t.matches("card in").count() == 2 || std::time::Instant::now() > end {
+            break t;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let hex = |a: u32| -> String { a.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect() };
+    assert!(text.contains("card in"), "{text}");
+    assert!(
+        !text.contains(&guest.to_string()) && !text.contains(&hex(guest)),
+        "{text}"
+    );
+    assert!(
+        text.contains(&own.to_string()) && text.contains(&hex(own)),
+        "{text}"
+    );
+    let tag = super::super::club::guest_tag(guest);
+    assert!(
+        text.contains(&format!("card in: Aime id {tag}")) && text.contains(&format!("<{tag}>")),
+        "{text}"
+    );
+}
