@@ -43,7 +43,7 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -308,7 +308,12 @@ impl Club {
 
     /// One short log line: the card count, then each club card's id, coach id, play count and [`team_tag`].
     pub fn summary(&self) -> String {
-        let mut s = format!("aime {}: {} card(s)", self.aime, self.coaches.len());
+        self.summary_as(&self.aime.to_string())
+    }
+
+    /// [`Club::summary`] with `who` for the Aime id (a host's log names a guest by [`guest_tag`]).
+    pub fn summary_as(&self, who: &str) -> String {
+        let mut s = format!("aime {who}: {} card(s)", self.coaches.len());
         for k in &self.coaches {
             let team = k.save.as_ref().map_or("-".into(), |v| team_tag(&v.block));
             s += &format!(
@@ -426,6 +431,20 @@ fn delete(db: &Connection, aime: u32) -> rusqlite::Result<()> {
         db.execute(&format!("DELETE FROM {t} WHERE aime_id = ?1"), [aime])?;
     }
     Ok(())
+}
+
+/// Deletes every guest club and the `guests` rows in `db` (the caller's transaction); returns how many. Also the
+/// SAVE LOGS copy of the store (save_logs.rs), so a guest's Aime id never leaves the host (#488).
+pub(super) fn drop_guests(db: &Connection) -> rusqlite::Result<usize> {
+    let aimes: Vec<u32> = db
+        .prepare("SELECT aime_id FROM guests")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for &a in &aimes {
+        delete(db, a)?;
+    }
+    db.execute("DELETE FROM guests", [])?;
+    Ok(aimes.len())
 }
 
 /// Writes every row of `c` under `c.aime` (the caller's transaction, after [`delete`]).
@@ -670,6 +689,14 @@ impl Store {
         tx.commit().map_err(db_err)
     }
 
+    /// Host: the Aime ids of the arcade guests whose clubs are here now (the game server hides them in its log).
+    pub fn guest_ids(&self) -> rusqlite::Result<Vec<u32>> {
+        self.0
+            .prepare("SELECT aime_id FROM guests")?
+            .query_map([], |r| r.get(0))?
+            .collect()
+    }
+
     /// Host start: drops every guest club a crash left behind, each kept in `backups` first (#462); returns how many.
     pub fn purge_guests(&mut self) -> Result<usize, String> {
         let tx = self.0.transaction().map_err(db_err)?;
@@ -791,6 +818,62 @@ impl Ask {
     }
 }
 
+/// An arcade guest's Aime id as the host's logs write it (#488): `guest-` and 8 hex digits of a SHA-256 keyed with
+/// this run's random key, so one id reads the same through a run's log and the log never gives the id back.
+///
+/// shortcut: the key lives one process, so two runs, or a desk and a game server in two processes, give one guest
+/// two tags; keep the key in the store if a log reader needs them matched
+pub fn guest_tag(aime: u32) -> String {
+    static KEY: OnceLock<[u8; 16]> = OnceLock::new();
+    let key = KEY.get_or_init(|| {
+        let mut k = [0u8; 16];
+        if getrandom::fill(&mut k).is_err() {
+            let h = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0u8);
+            k[..8].copy_from_slice(&h.to_le_bytes());
+        }
+        k
+    });
+    let h = Sha256::new()
+        .chain_update(key)
+        .chain_update(aime.to_le_bytes())
+        .finalize();
+    format!("guest-{:02x}{:02x}{:02x}{:02x}", h[0], h[1], h[2], h[3])
+}
+
+/// A host's log `line` with each guest's Aime id turned into its tag (`guests`: id and [`guest_tag`], made once per
+/// id): as a whole decimal number, and as the little-endian hex a request dump shows it in.
+pub(super) fn hide_guests(line: &str, guests: &[(u32, String)]) -> String {
+    if guests.is_empty() {
+        return line.to_owned();
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(at) = rest.find(|c: char| c.is_ascii_digit()) {
+        out += &rest[..at];
+        rest = &rest[at..];
+        let n = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        let tag = rest[..n]
+            .parse::<u32>()
+            .ok()
+            .and_then(|a| guests.iter().find(|(g, _)| *g == a));
+        match tag {
+            Some((_, t)) => out += t,
+            None => out += &rest[..n],
+        }
+        rest = &rest[n..];
+    }
+    out += rest;
+    for (a, tag) in guests {
+        let hex: String = a.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        if out.contains(&hex) {
+            out = out.replace(&hex, &format!("<{tag}>"));
+        }
+    }
+    out
+}
+
 /// Host: answers one `CLUB` request. `head` is the line, `rest` what came after it, `held` says whether a seat is
 /// leased on the desk now, `own` whether an Aime id is one of the host's own cards (`aimedb::Db::holds`); `public`:
 /// a public server's store, which needs no seat and has no own cards, with whether a card is on its game server now
@@ -818,6 +901,14 @@ pub fn serve(
     let mut store = match Store::open(db) {
         Ok(s) => s,
         Err(e) => return no(conn, &format!("store: {e}")),
+    };
+    // the host's log names a guest by its tag (#488); a public server keeps plain ids in its maintainers' logs
+    let who = |a: u32| {
+        if public.is_some() {
+            a.to_string()
+        } else {
+            guest_tag(a)
+        }
     };
     let (reply, body, said) = match ask {
         Ask::Put {
@@ -864,9 +955,10 @@ pub fn serve(
                 Ok(link) => {
                     let json = serde_json::to_vec(&link).unwrap_or_default();
                     let said = format!(
-                        "club in: seat {seat}, Aime id {aime}, {} clubs; home {}",
+                        "club in: seat {seat}, Aime id {}, {} clubs; home {}",
+                        who(aime),
                         club.coaches.len(),
-                        club.summary()
+                        club.summary_as(&who(club.aime))
                     );
                     (format!("OK {}\n", json.len()), json, said)
                 }
@@ -881,9 +973,10 @@ pub fn serve(
                     ("SAME\n".to_owned(), Vec::new(), String::new())
                 } else {
                     let said = format!(
-                        "club out: Aime id {aime}, {} clubs; {}",
+                        "club out: Aime id {}, {} clubs; {}",
+                        who(aime),
                         club.coaches.len(),
-                        club.summary()
+                        club.summary_as(&who(club.aime))
                     );
                     (format!("OK {} {now}\n", json.len()), json, said)
                 }
@@ -894,7 +987,7 @@ pub fn serve(
             Ok(()) => (
                 "OK 0\n".to_owned(),
                 Vec::new(),
-                format!("club home: Aime id {aime}, dropped here"),
+                format!("club home: Aime id {}, dropped here", who(aime)),
             ),
             Err(why) => return no(conn, &why),
         },

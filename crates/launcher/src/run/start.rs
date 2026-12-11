@@ -1415,8 +1415,15 @@ impl Run<'_> {
             Ok(n) => self.tell("  ", &Text::key("launcher.run_guests_dropped").arg("n", n)),
             Err(e) => self.tell("  ", &Text::key("launcher.run_guests_unchecked").arg("error", e)),
         }
+        // an arcade host: its log names every card that is not this PC's own by a tag (#488)
+        let opts = gamesvr::Options {
+            game,
+            skip_tutorial: skip,
+            own_cards: Some(self.kit.save().join("aimedb.json")),
+            ..gamesvr::Options::default()
+        };
         self.gamesvr = Some(
-            gamesvr::spawn_with(listener, self.kit.save().join("gamesvr"), log, game, skip)
+            gamesvr::spawn_opts(listener, store, log, opts)
                 .map_err(|e| Failed(Text::key("launcher.run_gamesvr_failed").arg("error", e)))?,
         );
         self.tell(

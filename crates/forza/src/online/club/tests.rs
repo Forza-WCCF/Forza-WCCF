@@ -1661,3 +1661,54 @@ fn a_desk_with_no_club_store_lets_the_game_start() {
         .unwrap();
     assert_eq!(why, NotIn::Home("no club store here".into()));
 }
+
+/// #488: the host's desk log names an arcade guest by a hash, never by the card's Aime id (the home club's id
+/// included), on the way in, out and home.
+#[test]
+fn the_desk_log_hides_a_guests_aime_id() {
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("host.db");
+    drop(store_with(&db, &club(OWN, &[(1, 1)])));
+    let (home, here) = (1_234_567_890u32, 2_345_678_901u32);
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = l.local_addr().unwrap();
+    let said = Arc::new(Mutex::new(Vec::<String>::new()));
+    let keep = said.clone();
+    thread::spawn(move || {
+        for c in l.incoming() {
+            let mut c = c.unwrap();
+            let mut buf = Vec::new();
+            while !buf.contains(&b'\n') {
+                let mut b = [0u8; 256];
+                match c.read(&mut b) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&b[..n]),
+                }
+            }
+            let Some(at) = buf.iter().position(|&b| b == b'\n') else {
+                continue;
+            };
+            let rest = buf.split_off(at + 1);
+            let line = String::from_utf8_lossy(&buf).trim().to_owned();
+            if let Ok(s) = serve(&db, &line, rest, &mut c, &|s| s == 2, &|a| a == OWN, None) {
+                keep.lock().unwrap().push(s);
+            }
+        }
+    });
+    send(at, 2, here, CODE, &club(home, &[(1, 1)])).unwrap();
+    assert!(fetch(at, here, CODE, "").unwrap().is_some());
+    release(at, here, CODE).unwrap();
+    let said = said.lock().unwrap().join("\n");
+    assert_eq!(said.lines().count(), 3, "{said}");
+    for id in [home, here] {
+        assert!(!said.contains(&id.to_string()), "{said}");
+    }
+    assert!(
+        said.contains(&guest_tag(here)) && said.contains(&guest_tag(home)),
+        "{said}"
+    );
+    // the same id, the same tag; another id, another
+    assert_eq!(guest_tag(here), guest_tag(here));
+    assert_ne!(guest_tag(here), guest_tag(home));
+    assert_eq!(guest_tag(here).len(), "guest-".len() + 8);
+}

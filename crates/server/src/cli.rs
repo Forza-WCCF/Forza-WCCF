@@ -331,6 +331,8 @@ fn start_gmsvr(
         matcher,
         sessions,
         no_timed_cups: g.no_timed_cups,
+        // a public server keeps plain Aime ids in its own logs (#488)
+        own_cards: None,
         ..Default::default()
     };
     let mut handles = Vec::new();

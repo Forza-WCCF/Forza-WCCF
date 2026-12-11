@@ -7,13 +7,13 @@
 //! answered from a SQLite store, `<save_dir>/gamesvr.db`, by the recipe of docs/research/ONLINE-2017-18.md ("M1");
 //! every other message gets zeros. A request the store refuses (short, wrong revision, unknown ids) gets errCode 1.
 
-use super::club::team_tag;
+use super::club::{guest_tag, hide_guests, team_tag};
 use super::sessions::{Session, Sessions};
 use super::vs::{self, Matcher, VsConfig};
 use crate::service::{Handle, Log, accept_loop};
 use chrono::Datelike as _;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, IoSlice, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -1962,6 +1962,9 @@ pub struct Options {
     /// held and never opens the Universal Championship; cups come only from `schedule_option.conf` (the ovh1 hourly
     /// arcade, crates/linux-host `cups`)
     pub no_timed_cups: bool,
+    /// An arcade host's own cards (the Launcher's `aimedb.json`): every other Aime id a request carries is a guest's,
+    /// and the log names it by its [`guest_tag`] (#488). None (`forza-server all`) keeps the plain ids
+    pub own_cards: Option<PathBuf>,
 }
 
 impl Default for Options {
@@ -1978,12 +1981,16 @@ impl Default for Options {
             matcher: None,
             sessions: None,
             no_timed_cups: false,
+            own_cards: None,
         }
     }
 }
 
 /// Frames a connection may send in a second before it is made to wait (the rest of that second).
 pub const MAX_RATE: u32 = 100;
+
+/// The requests whose +4 is the card's Aime id (`club`'s list, the control's BEST_ELEVEN pair aside).
+const AIME_AT_4: [u16; 8] = [271, 275, 277, 279, 285, 287, 289, 315];
 
 /// Largest legal frame: the biggest answer or request payload plus the 40-byte header.
 pub const MAX_FRAME: usize = 33600 + 40;
@@ -2072,6 +2079,7 @@ pub fn spawn_opts(
         matcher,
         sessions,
         no_timed_cups,
+        own_cards,
     } = opts;
     let sessions = sessions.unwrap_or_default();
     let vs = vs.map(|cfg| {
@@ -2120,6 +2128,22 @@ pub fn spawn_opts(
             Slot(&peers, peer.ip())
         };
         log(&format!("connected {peer}"));
+        // an arcade host never logs a guest's Aime id (#488): each id a request carries that is not one of its own
+        // cards is a guest's, tagged once per connection
+        let guests: Arc<Mutex<Vec<(u32, String)>>> = Arc::default();
+        let mut seen: HashSet<u32> = HashSet::new();
+        let log: Log = match &own_cards {
+            Some(_) => {
+                let (log, guests) = (log.clone(), guests.clone());
+                Arc::new(move |l: &str| {
+                    log(&hide_guests(
+                        l,
+                        &guests.lock().unwrap_or_else(PoisonError::into_inner),
+                    ))
+                })
+            }
+            None => log.clone(),
+        };
         let mut session: Session = sessions.open(peer, log.clone());
         // the header on the stack, one payload buffer per link (it grows to at most MAX_FRAME - 40 bytes)
         let (mut head, mut have) = ([0u8; 40], 0);
@@ -2187,6 +2211,23 @@ pub fn spawn_opts(
                 u16::from_le_bytes([head[8], head[9]]),
                 u16::from_le_bytes([head[10], head[11]]),
             );
+            if let Some(cards) = &own_cards
+                && AIME_AT_4.contains(&cmd)
+                && payload.len() >= 8
+            {
+                let aime = u32_at(&payload, 4);
+                // fails closed: a cards file it cannot read makes every id a guest's
+                if aime != 0
+                    && seen.insert(aime)
+                    && !crate::standins::aimedb::Db::open(cards.clone())
+                        .is_ok_and(|db| db.holds(aime))
+                {
+                    guests
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push((aime, guest_tag(aime)));
+                }
+            }
             let (status, id) = (u32_at(&head, 12), u32_at(&head, 20));
             let text =
                 String::from_utf8_lossy(head[25..40].split(|b| *b == 0).next().unwrap_or(&[]));

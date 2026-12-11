@@ -452,6 +452,7 @@ fn all_takes_a_players_club_without_a_seat() {
             .any(|l| l.contains("club in the arcade"))
     );
     let broker = std::fs::read_to_string(dir.join("logs").join("seat_broker.txt")).unwrap();
+    // a public server keeps the plain Aime id in its own log (#488 hides it on arcade hosts only)
     assert!(
         broker.contains(&format!("club in: seat 1, Aime id {aime}")),
         "{broker}"

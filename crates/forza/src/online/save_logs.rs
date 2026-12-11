@@ -11,7 +11,7 @@
 //! The save data goes whole under `save/`: `data\save`'s own files (the club card) up to [`SAVE_MAX`] each, never the
 //! card's access code (`seat1_aime.txt`) or a `*.tmp`; `aimedb.json` with each access code turned into a short hash, so
 //! the Aime ids stay readable; and the 2017-18 game server's store as a consistent copy (`VACUUM INTO`, as the Launcher
-//! may have it open), its arcade guests' tokens cut short. The access codes are also replaced in the logs (the Aime
+//! may have it open), without its arcade guests' clubs. The access codes are also replaced in the logs (the Aime
 //! stand-ins log them) and blanked in the dumps (also as UTF-16 and packed BCD). When the ZIP is too big the log tails get shorter, down to
 //! 64 KB; only if that is still too big the saves are left out and the tails start again from full. `report.txt` says
 //! what of the save data was left out. `pc.txt`: Windows, CPU, RAM, GPUs and display (scrubbed like the logs).
@@ -238,7 +238,7 @@ fn access_codes(kit: &Path) -> Vec<String> {
 }
 
 /// A consistent copy of the game server's store (the Launcher's stand-in may hold it open in WAL mode, so a file copy
-/// could be torn), the arcade guests' tokens cut to 8 characters: a token owns a guest's club on this host's desk.
+/// could be torn), without the arcade guests' clubs: their Aime ids and tokens never leave the host (#488).
 fn snapshot(db: &Path) -> Result<Vec<u8>, String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let out = dir.path().join("gamesvr.db");
@@ -247,7 +247,7 @@ fn snapshot(db: &Path) -> Result<Vec<u8>, String> {
         src.execute("VACUUM INTO ?1", [out.to_string_lossy()])?;
         drop(src);
         let copy = Connection::open(&out)?;
-        // secure_delete: the old tokens must not stay behind in freed pages
+        // secure_delete: the guests' rows must not stay behind in freed pages
         copy.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA secure_delete = ON;")?;
         let guests: bool = copy.query_row(
             "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'guests'",
@@ -255,7 +255,7 @@ fn snapshot(db: &Path) -> Result<Vec<u8>, String> {
             |r| r.get(0),
         )?;
         if guests {
-            copy.execute("UPDATE guests SET token = substr(token, 1, 8)", [])?;
+            super::club::drop_guests(&copy)?;
         }
         copy.close().map_err(|(_, e)| e)
     };
@@ -677,8 +677,71 @@ impl Scrub {
                 });
             }
         }
+        if self.folders {
+            data = blank_user_folders(data);
+        }
         data
     }
+}
+
+/// [`user_folders`] for a binary file: the NAME of every `\Users\NAME` ([`folder_name`]) turned into as many underscores, in 8-bit
+/// text and in UTF-16LE. It takes the 8.3 short name Windows writes in `TEMP` for a long or spaced folder
+/// (`ABCDEF~1`, #488), which no name of [`Scrub`] matches.
+fn blank_user_folders(mut data: Vec<u8>) -> Vec<u8> {
+    for w in [1, 2] {
+        let mut i = 0;
+        while i < data.len() {
+            match folder_name(&data, i, w) {
+                Some((a, b)) => {
+                    data[a..b].fill(b'_');
+                    i = b;
+                }
+                None => i += 1,
+            }
+        }
+    }
+    data
+}
+
+/// The bytes of NAME when a `\Users\NAME` starts at `i` in units of `w` bytes (1, or 2 for UTF-16LE), after any
+/// prefix (`C:`, `\Device\HarddiskVolume3`, `\\PC\C$`, none in `HOMEPATH`); NAME ends as in [`user_folders`], or
+/// after 255 units (a folder name's limit).
+fn folder_name(d: &[u8], i: usize, w: usize) -> Option<(usize, usize)> {
+    let at = |k: usize| -> Option<u16> {
+        let b = d.get(i + k * w..i + k * w + w)?;
+        Some(if w == 1 {
+            b[0].into()
+        } else {
+            u16::from_le_bytes([b[0], b[1]])
+        })
+    };
+    let ascii = |k: usize| {
+        at(k)
+            .and_then(|u| u8::try_from(u).ok())
+            .filter(u8::is_ascii)
+    };
+    let seps = |k: usize| {
+        (k..)
+            .take_while(|&j| matches!(ascii(j), Some(b'\\' | b'/')))
+            .count()
+    };
+    let a = seps(0);
+    let u = a;
+    if a == 0 || !(0..5).all(|j| ascii(u + j).map(|c| c.to_ascii_lowercase()) == Some(b"users"[j]))
+    {
+        return None;
+    }
+    let b = seps(u + 5);
+    let name = u + 5 + b;
+    let end = name
+        + (name..name + 255)
+            .take_while(|&k| {
+                at(k).is_some_and(|c| {
+                    c >= 0x20 && !ascii(k).is_some_and(|c| b"\\/\"'<>|:*?".contains(&c))
+                })
+            })
+            .count();
+    (b > 0 && end > name && ascii(name) != Some(b' ')).then_some((i + name * w, i + end * w))
 }
 
 /// What ends a match: anything (a name may sit inside a word), a byte that is not a letter or digit (a whole word),
@@ -1637,6 +1700,33 @@ mod tests {
         }
     }
 
+    /// #488: a long or spaced user folder's 8.3 short name (`TEMP=C:\Users\ABCDEF~1\...`) leaves a dump in UTF-16
+    /// and 8-bit text, and so does any other user's folder; the length stays and the rest of the path too.
+    #[test]
+    fn a_short_user_folder_name_leaves_a_dump() {
+        let scrub = Scrub {
+            home: r"C:\Users\Abcdef Ghijkl".into(),
+            user: "Abcdef Ghijkl".into(),
+            pc: "DESKTOP-1".into(),
+            folders: true,
+        };
+        // drive-less forms too: an NT handle name, HOMEPATH, a UNC path
+        let text = "TEMP=C:\\Users\\ABCDEF~1\\AppData\\Local\\Temp\0d:/users/Other.Pc/x\0\
+                    \\Device\\HarddiskVolume3\\Users\\DEVNAM~1\\x\0HOMEPATH=\\Users\\Homename\0\
+                    \\\\PC\\C$\\Users\\Uncname\\y\0";
+        let dump = [utf8(text), utf16(text)].map(Option::unwrap).concat();
+        let out = scrub.blank(dump.clone());
+        assert_eq!(out.len(), dump.len());
+        let encs: [Enc; 2] = [utf8, utf16];
+        for enc in encs {
+            for name in ["ABCDEF~1", "Other.Pc", "DEVNAM~1", "Homename", "Uncname"] {
+                assert!(holds(&dump, name, enc) && !holds(&out, name, enc), "{name}");
+            }
+            assert!(holds(&out, "\\AppData\\Local\\Temp", enc) && holds(&out, "/x", enc));
+        }
+        assert!(out.starts_with(b"TEMP=C:\\Users\\________\\AppData"));
+    }
+
     /// #382: a name shorter than a dump's minimum goes where it is a whole string, in each encoding.
     #[test]
     fn a_one_kanji_pc_name_leaves_a_dump_in_every_encoding() {
@@ -2046,13 +2136,16 @@ mod tests {
         )
         .unwrap();
         // the stand-in holds the store open in WAL mode: the rows sit in gamesvr.db-wal, not yet in gamesvr.db
-        let live = Connection::open(save.join("gamesvr").join("gamesvr.db")).unwrap();
-        live.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
-             CREATE TABLE guests (aime_id INTEGER PRIMARY KEY, token TEXT NOT NULL);
-             INSERT INTO guests VALUES (42, 'abcdef0123456789abcdef');",
-        )
-        .unwrap();
+        let live =
+            crate::online::gamesvr::Store::open(&save.join("gamesvr").join("gamesvr.db")).unwrap();
+        live.0
+            .execute_batch(
+                "PRAGMA wal_autocheckpoint = 0;
+                 INSERT INTO guests VALUES (42, 'abcdef0123456789abcdef', 2, 0);
+                 INSERT INTO requests VALUES (42, 1, 277, x'00', 0);
+                 INSERT INTO requests VALUES (7, 1, 277, x'00', 0);",
+            )
+            .unwrap();
         let scrub = Scrub {
             user: "Mario".into(),
             ..Scrub::default()
@@ -2096,18 +2189,21 @@ mod tests {
         );
         let copy = d.path().join("copy.db");
         fs::write(&copy, read(&mut z, "save/gamesvr/gamesvr.db")).unwrap();
-        let token: String = Connection::open(&copy)
-            .unwrap()
-            .query_row("SELECT token FROM guests WHERE aime_id = 42", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        assert_eq!(token, "abcdef01");
+        // #488: no guest's Aime id or token (its row and its club's are gone); the host's own club stays
+        let rows = |sql: &str| -> i64 {
+            Connection::open(&copy)
+                .unwrap()
+                .query_row(sql, [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(rows("SELECT count(*) FROM guests"), 0);
+        assert_eq!(rows("SELECT count(*) FROM requests WHERE aime_id = 42"), 0);
+        assert_eq!(rows("SELECT count(*) FROM requests WHERE aime_id = 7"), 1);
         assert!(
             !fs::read(&copy)
                 .unwrap()
-                .windows(10)
-                .any(|w| w == b"abcdef0123")
+                .windows(8)
+                .any(|w| w == b"abcdef01")
         );
         // the session header: the card as its Aime id and a hash, never the access code, and the run's role
         let pc = String::from_utf8(read(&mut z, "pc.txt")).unwrap();
