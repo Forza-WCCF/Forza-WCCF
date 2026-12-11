@@ -452,12 +452,11 @@ fn all_takes_a_players_club_without_a_seat() {
             .any(|l| l.contains("club in the arcade"))
     );
     let broker = std::fs::read_to_string(dir.join("logs").join("seat_broker.txt")).unwrap();
-    // the guest's Aime id is a hash in the host's log (#488)
-    let club_in = broker
-        .lines()
-        .find(|l| l.contains("club in: seat 1, Aime id guest-"))
-        .unwrap_or_else(|| panic!("{broker}"));
-    assert!(!club_in.contains(&aime.to_string()), "{club_in}");
+    // a public server keeps the plain Aime id in its own log (#488 hides it on arcade hosts only)
+    assert!(
+        broker.contains(&format!("club in: seat 1, Aime id {aime}")),
+        "{broker}"
+    );
 }
 
 #[test]

@@ -826,9 +826,9 @@ pub fn guest_tag(aime: u32) -> String {
     format!("guest-{:02x}{:02x}{:02x}{:02x}", h[0], h[1], h[2], h[3])
 }
 
-/// A host's log `line` with each of `guests` turned into its [`guest_tag`]: as a whole decimal number, and as the
-/// little-endian hex a request dump shows it in.
-pub(super) fn hide_guests(line: &str, guests: &[u32]) -> String {
+/// A host's log `line` with each guest's Aime id turned into its tag (`guests`: id and [`guest_tag`], made once per
+/// id): as a whole decimal number, and as the little-endian hex a request dump shows it in.
+pub(super) fn hide_guests(line: &str, guests: &[(u32, String)]) -> String {
     if guests.is_empty() {
         return line.to_owned();
     }
@@ -840,16 +840,22 @@ pub(super) fn hide_guests(line: &str, guests: &[u32]) -> String {
         let n = rest
             .find(|c: char| !c.is_ascii_digit())
             .unwrap_or(rest.len());
-        match rest[..n].parse().ok().filter(|a| guests.contains(a)) {
-            Some(a) => out += &guest_tag(a),
+        let tag = rest[..n]
+            .parse::<u32>()
+            .ok()
+            .and_then(|a| guests.iter().find(|(g, _)| *g == a));
+        match tag {
+            Some((_, t)) => out += t,
             None => out += &rest[..n],
         }
         rest = &rest[n..];
     }
     out += rest;
-    for &a in guests {
+    for (a, tag) in guests {
         let hex: String = a.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect();
-        out = out.replace(&hex, &format!("<{}>", guest_tag(a)));
+        if out.contains(&hex) {
+            out = out.replace(&hex, &format!("<{tag}>"));
+        }
     }
     out
 }
@@ -881,6 +887,14 @@ pub fn serve(
     let mut store = match Store::open(db) {
         Ok(s) => s,
         Err(e) => return no(conn, &format!("store: {e}")),
+    };
+    // the host's log names a guest by its tag (#488); a public server keeps plain ids in its maintainers' logs
+    let who = |a: u32| {
+        if public.is_some() {
+            a.to_string()
+        } else {
+            guest_tag(a)
+        }
     };
     let (reply, body, said) = match ask {
         Ask::Put {
@@ -928,9 +942,9 @@ pub fn serve(
                     let json = serde_json::to_vec(&link).unwrap_or_default();
                     let said = format!(
                         "club in: seat {seat}, Aime id {}, {} clubs; home {}",
-                        guest_tag(aime),
+                        who(aime),
                         club.coaches.len(),
-                        club.summary_as(&guest_tag(club.aime))
+                        club.summary_as(&who(club.aime))
                     );
                     (format!("OK {}\n", json.len()), json, said)
                 }
@@ -946,9 +960,9 @@ pub fn serve(
                 } else {
                     let said = format!(
                         "club out: Aime id {}, {} clubs; {}",
-                        guest_tag(aime),
+                        who(aime),
                         club.coaches.len(),
-                        club.summary_as(&guest_tag(club.aime))
+                        club.summary_as(&who(club.aime))
                     );
                     (format!("OK {} {now}\n", json.len()), json, said)
                 }
@@ -959,7 +973,7 @@ pub fn serve(
             Ok(()) => (
                 "OK 0\n".to_owned(),
                 Vec::new(),
-                format!("club home: Aime id {}, dropped here", guest_tag(aime)),
+                format!("club home: Aime id {}, dropped here", who(aime)),
             ),
             Err(why) => return no(conn, &why),
         },

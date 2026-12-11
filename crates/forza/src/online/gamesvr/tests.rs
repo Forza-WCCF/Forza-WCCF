@@ -2298,18 +2298,10 @@ fn the_store_is_capped_and_indexed() {
     assert!(plan.contains("INDEX"), "{plan}");
 }
 
-/// #488: an arcade guest's card in, as the host's game server logs it: its Aime id is a hash, in the request dump
-/// and in the session's lines alike; the host's own card stays readable.
-#[test]
-fn the_host_log_hides_an_arcade_guests_aime_id() {
+/// The log of a game server with `own_cards` after a card in of each of `aimes`, each on its own connection.
+fn card_in_log(own_cards: Option<PathBuf>, aimes: &[u32]) -> String {
     use std::io::{Read, Write};
     let dir = tempfile::tempdir().unwrap();
-    let (guest, own) = (1_234_567_890u32, 1_111_111_111u32);
-    Store::open(&dir.path().join("gamesvr.db"))
-        .unwrap()
-        .0
-        .execute("INSERT INTO guests VALUES (?1, 't', 2, 0)", [guest])
-        .unwrap();
     let lines = Arc::new(Mutex::new(Vec::<String>::new()));
     let log: Log = {
         let lines = lines.clone();
@@ -2319,10 +2311,11 @@ fn the_host_log_hides_an_arcade_guests_aime_id() {
     let addr = l.local_addr().unwrap();
     let o = Options {
         dump: false,
+        own_cards,
         ..Options::default()
     };
     let _svc = spawn_opts(l, dir.path().into(), log, o).unwrap();
-    for aime in [guest, own] {
+    for &aime in aimes {
         let mut c = std::net::TcpStream::connect(addr).unwrap();
         let p = fixture(271, [aime, 0, 0]);
         c.write_all(&[&header(271, 1, 0, p.len(), 1)[..], &p].concat())
@@ -2333,26 +2326,60 @@ fn the_host_log_hides_an_arcade_guests_aime_id() {
         c.read_exact(&mut h).unwrap();
     }
     let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let text = loop {
+    loop {
         let t = lines.lock().unwrap().join("\n");
-        if t.matches("card in").count() == 2 || std::time::Instant::now() > end {
-            break t;
+        if t.matches("card in").count() == aimes.len() || std::time::Instant::now() > end {
+            return t;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
-    };
-    let hex = |a: u32| -> String { a.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect() };
+    }
+}
+
+fn le_hex(a: u32) -> String {
+    a.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// #488: an arcade guest's card in, as the host's game server logs it: every Aime id that is not one of the host's
+/// cards is a tag, in the request dump and in the session's lines alike, with no `guests` row for it (its bring
+/// failed); the host's own card stays readable.
+#[test]
+fn the_host_log_hides_an_arcade_guests_aime_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let (guest, own) = (1_234_567_890u32, 1_111_111_111u32);
+    let cards = dir.path().join("aimedb.json");
+    std::fs::write(&cards, format!(r#"{{"0123456789abcdef0123": {own}}}"#)).unwrap();
+    let text = card_in_log(Some(cards), &[guest, own]);
     assert!(text.contains("card in"), "{text}");
     assert!(
-        !text.contains(&guest.to_string()) && !text.contains(&hex(guest)),
+        !text.contains(&guest.to_string()) && !text.contains(&le_hex(guest)),
         "{text}"
     );
     assert!(
-        text.contains(&own.to_string()) && text.contains(&hex(own)),
+        text.contains(&own.to_string()) && text.contains(&le_hex(own)),
         "{text}"
     );
     let tag = super::super::club::guest_tag(guest);
     assert!(
         text.contains(&format!("card in: Aime id {tag}")) && text.contains(&format!("<{tag}>")),
+        "{text}"
+    );
+    // a cards file it cannot read hides every id (fails closed)
+    let bad = dir.path().join("bad.json");
+    std::fs::write(&bad, "not json").unwrap();
+    let text = card_in_log(Some(bad), &[own]);
+    assert!(
+        text.contains("card in") && !text.contains(&own.to_string()),
+        "{text}"
+    );
+}
+
+/// #488: a public server (`forza-server all`, no own cards) keeps every Aime id plain in its maintainers' log.
+#[test]
+fn a_public_server_log_keeps_plain_aime_ids() {
+    let guest = 1_234_567_890u32;
+    let text = card_in_log(None, &[guest]);
+    assert!(
+        text.contains(&format!("card in: Aime id {guest}")) && text.contains(&le_hex(guest)),
         "{text}"
     );
 }
