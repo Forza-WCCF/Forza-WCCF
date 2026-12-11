@@ -11,7 +11,7 @@
 //! The save data goes whole under `save/`: `data\save`'s own files (the club card) up to [`SAVE_MAX`] each, never the
 //! card's access code (`seat1_aime.txt`) or a `*.tmp`; `aimedb.json` with each access code turned into a short hash, so
 //! the Aime ids stay readable; and the 2017-18 game server's store as a consistent copy (`VACUUM INTO`, as the Launcher
-//! may have it open), its arcade guests' tokens cut short. The access codes are also replaced in the logs (the Aime
+//! may have it open), without its arcade guests' clubs. The access codes are also replaced in the logs (the Aime
 //! stand-ins log them) and blanked in the dumps (also as UTF-16 and packed BCD). When the ZIP is too big the log tails get shorter, down to
 //! 64 KB; only if that is still too big the saves are left out and the tails start again from full. `report.txt` says
 //! what of the save data was left out. `pc.txt`: Windows, CPU, RAM, GPUs and display (scrubbed like the logs).
@@ -238,7 +238,7 @@ fn access_codes(kit: &Path) -> Vec<String> {
 }
 
 /// A consistent copy of the game server's store (the Launcher's stand-in may hold it open in WAL mode, so a file copy
-/// could be torn), the arcade guests' tokens cut to 8 characters: a token owns a guest's club on this host's desk.
+/// could be torn), without the arcade guests' clubs: their Aime ids and tokens never leave the host (#488).
 fn snapshot(db: &Path) -> Result<Vec<u8>, String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let out = dir.path().join("gamesvr.db");
@@ -247,7 +247,7 @@ fn snapshot(db: &Path) -> Result<Vec<u8>, String> {
         src.execute("VACUUM INTO ?1", [out.to_string_lossy()])?;
         drop(src);
         let copy = Connection::open(&out)?;
-        // secure_delete: the old tokens must not stay behind in freed pages
+        // secure_delete: the guests' rows must not stay behind in freed pages
         copy.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA secure_delete = ON;")?;
         let guests: bool = copy.query_row(
             "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'guests'",
@@ -255,7 +255,7 @@ fn snapshot(db: &Path) -> Result<Vec<u8>, String> {
             |r| r.get(0),
         )?;
         if guests {
-            copy.execute("UPDATE guests SET token = substr(token, 1, 8)", [])?;
+            super::club::drop_guests(&copy)?;
         }
         copy.close().map_err(|(_, e)| e)
     };
@@ -2135,13 +2135,16 @@ mod tests {
         )
         .unwrap();
         // the stand-in holds the store open in WAL mode: the rows sit in gamesvr.db-wal, not yet in gamesvr.db
-        let live = Connection::open(save.join("gamesvr").join("gamesvr.db")).unwrap();
-        live.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
-             CREATE TABLE guests (aime_id INTEGER PRIMARY KEY, token TEXT NOT NULL);
-             INSERT INTO guests VALUES (42, 'abcdef0123456789abcdef');",
-        )
-        .unwrap();
+        let live =
+            crate::online::gamesvr::Store::open(&save.join("gamesvr").join("gamesvr.db")).unwrap();
+        live.0
+            .execute_batch(
+                "PRAGMA wal_autocheckpoint = 0;
+                 INSERT INTO guests VALUES (42, 'abcdef0123456789abcdef', 2, 0);
+                 INSERT INTO requests VALUES (42, 1, 277, x'00', 0);
+                 INSERT INTO requests VALUES (7, 1, 277, x'00', 0);",
+            )
+            .unwrap();
         let scrub = Scrub {
             user: "Mario".into(),
             ..Scrub::default()
@@ -2185,18 +2188,21 @@ mod tests {
         );
         let copy = d.path().join("copy.db");
         fs::write(&copy, read(&mut z, "save/gamesvr/gamesvr.db")).unwrap();
-        let token: String = Connection::open(&copy)
-            .unwrap()
-            .query_row("SELECT token FROM guests WHERE aime_id = 42", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        assert_eq!(token, "abcdef01");
+        // #488: no guest's Aime id or token (its row and its club's are gone); the host's own club stays
+        let rows = |sql: &str| -> i64 {
+            Connection::open(&copy)
+                .unwrap()
+                .query_row(sql, [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(rows("SELECT count(*) FROM guests"), 0);
+        assert_eq!(rows("SELECT count(*) FROM requests WHERE aime_id = 42"), 0);
+        assert_eq!(rows("SELECT count(*) FROM requests WHERE aime_id = 7"), 1);
         assert!(
             !fs::read(&copy)
                 .unwrap()
-                .windows(10)
-                .any(|w| w == b"abcdef0123")
+                .windows(8)
+                .any(|w| w == b"abcdef01")
         );
         // the session header: the card as its Aime id and a hash, never the access code, and the run's role
         let pc = String::from_utf8(read(&mut z, "pc.txt")).unwrap();

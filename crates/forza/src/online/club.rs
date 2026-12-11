@@ -433,6 +433,20 @@ fn delete(db: &Connection, aime: u32) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Deletes every guest club and the `guests` rows in `db` (the caller's transaction); returns how many. Also the
+/// SAVE LOGS copy of the store (save_logs.rs), so a guest's Aime id never leaves the host (#488).
+pub(super) fn drop_guests(db: &Connection) -> rusqlite::Result<usize> {
+    let aimes: Vec<u32> = db
+        .prepare("SELECT aime_id FROM guests")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for &a in &aimes {
+        delete(db, a)?;
+    }
+    db.execute("DELETE FROM guests", [])?;
+    Ok(aimes.len())
+}
+
 /// Writes every row of `c` under `c.aime` (the caller's transaction, after [`delete`]).
 fn insert(db: &Connection, c: &Club) -> rusqlite::Result<()> {
     for k in &c.coaches {
