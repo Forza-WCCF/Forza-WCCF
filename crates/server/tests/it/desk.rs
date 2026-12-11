@@ -193,7 +193,10 @@ fn a_club_needs_a_held_seat() {
         },
     );
     let err = club::send(desk.addr(), 2, 50, code, &mine).unwrap_err();
-    assert!(err.contains("seat 2 is not taken"), "{err}");
+    assert!(
+        matches!(&err, club::NotIn::Home(w) if w.contains("seat 2 is not taken")),
+        "{err:?}"
+    );
     let mut seat = std::net::TcpStream::connect(desk.addr()).unwrap();
     seat.write_all(b"WANT SEAT 2\n").unwrap();
     let mut b = [0u8; 64];

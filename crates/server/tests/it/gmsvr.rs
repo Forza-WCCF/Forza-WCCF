@@ -422,7 +422,10 @@ fn all_takes_a_players_club_without_a_seat() {
         ..Default::default()
     };
     let err = club::send(desk, 1, aime, other, &theirs).unwrap_err();
-    assert!(err.contains("another player"), "{err}");
+    assert!(
+        matches!(&err, club::NotIn::Home(w) if w.contains("another player")),
+        "{err:?}"
+    );
     assert!(club::fetch(desk, aime, other, "").is_err());
     club::send(desk, 1, aime + 1, other, &theirs).unwrap();
     // a club made on the server comes home within a poll

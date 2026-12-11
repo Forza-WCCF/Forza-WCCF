@@ -728,7 +728,7 @@ fn session(
         // an arcade guest's own club, to the host's store and back (forza::online::club checks every record)
         ["CLUB", ..] if !e1011 => {
             let Some(db) = &sh.cfg.club_db else {
-                return out.write_all(b"NO no club store here\n");
+                return out.write_all(format!("NO {}\n", forza::online::club::NO_STORE).as_bytes());
             };
             let public = sh.cfg.club_public;
             // the game server's allowlist holds for the clubs brought to it as well

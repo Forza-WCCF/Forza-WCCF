@@ -38,11 +38,11 @@ use crate::service::{Handle, Log};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -507,6 +507,37 @@ fn set_aside(tx: &Connection, aime: u32, what: &str) -> Result<(), String> {
 /// The desk's answer for a card whose club it does not hold (never brought, or the arcade restarted).
 const NOT_BROUGHT: &str = "no club of this card was brought here";
 
+/// A desk with no club store (`crates/server` desk): it can hold no club.
+pub const NO_STORE: &str = "no club store here";
+
+/// A GET's refusal that proves the arcade holds no copy under the asking card's token.
+fn holds_none(e: &str) -> bool {
+    [NOT_BROUGHT, ANOTHER, NO_STORE].contains(&e)
+}
+
+/// The newest request per store and Aime id: a PUT is taken only while it is the newest, so one whose answer the
+/// guest gave up on cannot land after the guest's next PUT or GET of that card (#462).
+static NEWEST: Mutex<BTreeMap<(PathBuf, u32), (u64, Instant)>> = Mutex::new(BTreeMap::new());
+static TICKETS: AtomicU64 = AtomicU64::new(0);
+
+/// Puts a request for `key` last in line: it is the newest until another request of that card comes.
+fn ticket(key: &(PathBuf, u32)) -> u64 {
+    ticket_at(key, Instant::now())
+}
+
+/// [`ticket`] taken at `now` (a test seam for the age prune).
+fn ticket_at(key: &(PathBuf, u32), now: Instant) -> u64 {
+    let ticket = TICKETS.fetch_add(1, Ordering::Relaxed);
+    let mut newest = NEWEST.lock().unwrap_or_else(PoisonError::into_inner);
+    // bounded against a flood of card ids: past the cap only entries older than any live PUT go (its body read
+    // stops at 60 s, `read_body`), so a live PUT keeps its place however many other cards come
+    if newest.len() >= 4096 {
+        newest.retain(|_, (_, at)| now.saturating_duration_since(*at) < Duration::from_secs(180));
+    }
+    newest.insert(key.clone(), (ticket, now));
+    ticket
+}
+
 /// The rows of `aime` the desk imported for the guest holding `token`; `Err` for any other Aime id or token.
 fn owned(db: &Connection, aime: u32, token: &str) -> Result<(), String> {
     match guest_token(db, aime).map_err(db_err)? {
@@ -534,7 +565,7 @@ impl Store {
     /// A public server's desk beside its own game server (`forza-server all`): no host club to keep, so the
     /// brought club replaces whatever the server kept for the card (a copy that never went home, a club made
     /// there), and past [`MAX_PUBLIC_GUESTS`] the oldest guest copy whose card is not `playing` on the game server
-    /// makes room. Another token's copy is still refused.
+    /// makes room. Another token's copy is still refused, and so is its own token's while the card is `playing`.
     pub fn import_public(
         &mut self,
         club: &Club,
@@ -558,6 +589,10 @@ impl Store {
         let tx = self.0.transaction().map_err(db_err)?;
         match guest_token(&tx, aime).map_err(db_err)? {
             Some(t) if t != token => return Err(ANOTHER.into()),
+            // a second PC with the same card would swap out the copy the first one plays (#462)
+            Some(_) if public.is_some_and(|playing| playing(aime)) => {
+                return Err("this card is playing on this server now".into());
+            }
             // a rejoin: the arcade's copy may be newer than the home club brought again (a Launcher killed mid-run)
             Some(_) => set_aside(&tx, aime, "rejoined")?,
             None => {
@@ -635,18 +670,19 @@ impl Store {
         tx.commit().map_err(db_err)
     }
 
-    /// Host start: drops every guest club a crash left behind; returns how many.
-    pub fn purge_guests(&mut self) -> rusqlite::Result<usize> {
-        let tx = self.0.transaction()?;
+    /// Host start: drops every guest club a crash left behind, each kept in `backups` first (#462); returns how many.
+    pub fn purge_guests(&mut self) -> Result<usize, String> {
+        let tx = self.0.transaction().map_err(db_err)?;
         let aimes: Vec<u32> = tx
-            .prepare("SELECT aime_id FROM guests")?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+            .prepare("SELECT aime_id FROM guests")
+            .and_then(|mut q| q.query_map([], |r| r.get(0))?.collect())
+            .map_err(db_err)?;
         for &a in &aimes {
-            delete(&tx, a)?;
+            set_aside(&tx, a, "purged")?;
+            delete(&tx, a).map_err(db_err)?;
         }
-        tx.execute("DELETE FROM guests", [])?;
-        tx.commit()?;
+        tx.execute("DELETE FROM guests", []).map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
         Ok(aimes.len())
     }
 
@@ -776,6 +812,9 @@ pub fn serve(
     let Some(ask) = Ask::parse(head) else {
         return no(conn, "a bad request");
     };
+    let (Ask::Put { aime, .. } | Ask::Get { aime, .. } | Ask::Done { aime, .. }) = ask;
+    let key = (db.to_path_buf(), aime);
+    let ticket = ticket(&key);
     let mut store = match Store::open(db) {
         Ok(s) => s,
         Err(e) => return no(conn, &format!("store: {e}")),
@@ -811,11 +850,16 @@ pub fn serve(
                 Ok(c) => c,
                 Err(e) => return no(conn, &format!("not a club ({e})")),
             };
-            let imported = if let Some(playing) = public {
+            // held to the commit: no newer request of the card is let in between the check and the commit
+            let newest = NEWEST.lock().unwrap_or_else(PoisonError::into_inner);
+            let imported = if newest.get(&key).map(|e| e.0) != Some(ticket) {
+                Err("a newer request for this card came while this one was read".to_owned())
+            } else if let Some(playing) = public {
                 store.import_public(&club, aime, seat, &token, playing)
             } else {
                 store.import_guest(&club, aime, seat, &token)
             };
+            drop(newest);
             match imported {
                 Ok(link) => {
                     let json = serde_json::to_vec(&link).unwrap_or_default();
@@ -882,39 +926,46 @@ fn read_body(conn: &mut TcpStream, mut data: Vec<u8>, size: usize) -> io::Result
 
 /// One request to the desk at `desk`: the reply's line and its body (`OK size ...` is followed by size bytes).
 fn ask(desk: SocketAddr, head: &str, body: &[u8]) -> Result<(String, Vec<u8>), String> {
-    let mut c =
-        TcpStream::connect_timeout(&desk, Duration::from_secs(6)).map_err(|e| e.to_string())?;
+    exchange(desk, head, body).map_err(|e| e.to_string())
+}
+
+/// [`ask`], with a refusal told from a lost answer: [`NotIn::Home`] when the desk said `NO` (it did nothing),
+/// [`NotIn::Held`] when no whole answer came (the desk may have done it, or may do it yet).
+fn exchange(desk: SocketAddr, head: &str, body: &[u8]) -> Result<(String, Vec<u8>), NotIn> {
+    let lost = |e: io::Error| NotIn::Held(e.to_string());
+    let mut c = TcpStream::connect_timeout(&desk, Duration::from_secs(6)).map_err(lost)?;
     c.set_read_timeout(Some(Duration::from_secs(30)))
-        .map_err(|e| e.to_string())?;
+        .map_err(lost)?;
     c.write_all(head.as_bytes())
         .and_then(|()| c.write_all(body))
-        .map_err(|e| e.to_string())?;
+        .map_err(lost)?;
     let mut all = Vec::new();
     c.take((MAX_BYTES + 256) as u64)
         .read_to_end(&mut all)
-        .map_err(|e| e.to_string())?;
-    let at = all.iter().position(|&b| b == b'\n').ok_or("no answer")?;
+        .map_err(lost)?;
+    let at = all
+        .iter()
+        .position(|&b| b == b'\n')
+        .ok_or_else(|| NotIn::Held("no answer".into()))?;
     let line = String::from_utf8_lossy(&all[..at]).into_owned();
     let rest = all.split_off(at + 1);
     match line.split_whitespace().collect::<Vec<_>>()[..] {
         ["OK", n, ..] if n.parse() == Ok(rest.len()) => Ok((line, rest)),
         ["SAME"] => Ok((line, rest)),
-        _ => Err(line.strip_prefix("NO ").unwrap_or(&line).to_owned()),
+        ["NO", ..] => Err(NotIn::Home(
+            line.strip_prefix("NO ").unwrap_or(&line).to_owned(),
+        )),
+        _ => Err(NotIn::Held(line)),
     }
 }
 
-/// Sends the home club; the host's id map comes back.
-pub fn send(
-    desk: SocketAddr,
-    seat: u8,
-    aime: u32,
-    code: &str,
-    club: &Club,
-) -> Result<Link, String> {
-    let json = serde_json::to_vec(club).map_err(|e| e.to_string())?;
+/// Sends the home club; the host's id map comes back. `Err`: [`NotIn::Home`] when the desk refused it (nothing
+/// taken), [`NotIn::Held`] when no whole answer came (the desk may have taken it, or may take it yet).
+pub fn send(desk: SocketAddr, seat: u8, aime: u32, code: &str, club: &Club) -> Result<Link, NotIn> {
+    let json = serde_json::to_vec(club).map_err(|e| NotIn::Home(e.to_string()))?;
     let head = format!("CLUB PUT {seat} {aime} {} {}\n", token(code), json.len());
-    let (_, body) = ask(desk, &head, &json)?;
-    serde_json::from_slice(&body).map_err(|e| e.to_string())
+    let (_, body) = exchange(desk, &head, &json)?;
+    serde_json::from_slice(&body).map_err(|e| NotIn::Held(e.to_string()))
 }
 
 /// The host's copy and its stamp, or `None` when it is still `stamp`.
@@ -1458,6 +1509,24 @@ pub struct Guest {
     pub poll: Duration,
 }
 
+/// Why [`Guest::bring`] left the club home.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NotIn {
+    /// The arcade holds no copy under this card's token: the player plays with what the arcade has for the card.
+    Home(String),
+    /// The arcade may hold this card's club (an answer lost, a marker not written) and nothing here would bring it
+    /// home: no game may start on it (#462). The next bring's PUT replaces that copy.
+    Held(String),
+}
+
+impl std::fmt::Display for NotIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotIn::Home(why) | NotIn::Held(why) => f.write_str(why),
+        }
+    }
+}
+
 /// The club out in an arcade: pulls it home every [`POLL`] and once more when dropped (the run's end), then tells the
 /// host; the marker goes only after that last copy is home.
 pub struct Trip {
@@ -1474,17 +1543,31 @@ impl Trip {
 
 impl Guest {
     /// JOIN: backs the home club up, sends it, marks it out, and starts the copy-back. `Err`: the club stays home
-    /// (nothing marked), the player plays with what the arcade has for the card.
-    pub fn bring(self, log: Log) -> Result<Trip, String> {
-        std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
-        let store = Store::open(&self.dir.join("gamesvr.db")).map_err(db_err)?;
-        let club = store.club(self.home_aime).map_err(db_err)?;
-        let json = serde_json::to_vec(&club).map_err(|e| e.to_string())?;
+    /// (nothing marked); [`NotIn`] says whether a game may start.
+    pub fn bring(self, log: Log) -> Result<Trip, NotIn> {
+        std::fs::create_dir_all(&self.dir).map_err(|e| NotIn::Home(e.to_string()))?;
+        let store =
+            Store::open(&self.dir.join("gamesvr.db")).map_err(|e| NotIn::Home(db_err(e)))?;
+        let club = store
+            .club(self.home_aime)
+            .map_err(|e| NotIn::Home(db_err(e)))?;
+        let json = serde_json::to_vec(&club).map_err(|e| NotIn::Home(e.to_string()))?;
         let saved = backup(&self.dir, &format!("club-{}", self.home_aime), &json)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| NotIn::Home(e.to_string()))?;
         log(&format!("home club backed up: {}", saved.display()));
         log(&format!("club copy-in, home: {}", club.summary()));
-        let link = send(self.desk, self.seat, self.arcade_aime, &self.code, &club)?;
+        // sent once: a lost answer (a reset, the 30 s timeout) may leave the club taken, and a second PUT's OK is not
+        // final while the desk may still take the first after it; the next start's same-token PUT replaces that copy
+        let link = match send(self.desk, self.seat, self.arcade_aime, &self.code, &club) {
+            Ok(link) => link,
+            Err(NotIn::Held(why)) => {
+                log(&format!(
+                    "club copy-in got no answer ({why}): the arcade may hold the club, so no game starts on it"
+                ));
+                return Err(NotIn::Held(why));
+            }
+            Err(NotIn::Home(why)) => return Err(self.not_in(why, &log)),
+        };
         let out = Out {
             arcade: self.arcade.clone(),
             since: now(),
@@ -1497,7 +1580,12 @@ impl Guest {
             back_stamp: String::new(),
             back: 0,
         };
-        self.mark(&out).map_err(|e| e.to_string())?;
+        if let Err(e) = self.mark(&out) {
+            log(&format!(
+                "club in the arcade, but not marked out ({e}): no game starts on it"
+            ));
+            return Err(NotIn::Held(format!("club_out.json: {e}")));
+        }
         log(&format!(
             "club in the arcade: {} clubs, Aime id {} at home, {} here",
             club.coaches.len(),
@@ -1511,7 +1599,8 @@ impl Guest {
         let thread = thread::Builder::new()
             .name("club-trip".into())
             .spawn(move || self.trip(out, store, &flag, &log, &p))
-            .map_err(|e| e.to_string())?;
+            // marked out with no trip: the next start's re-join brings that copy home first
+            .map_err(|e| NotIn::Held(e.to_string()))?;
         Ok(Trip {
             _handle: Handle::new(stop, thread),
             progress,
@@ -1547,8 +1636,8 @@ impl Guest {
         let (stamp, host) = match fetch(self.desk, self.arcade_aime, &self.code, "") {
             Ok(Some(got)) => got,
             Ok(None) => return Rejoin::Skip,
-            // the arcade restarted: its copy is gone, the bring makes a new one
-            Err(e) if e == NOT_BROUGHT => return Rejoin::Skip,
+            // the arcade restarted, or another token took the card there: its copy is gone, the bring makes a new one
+            Err(e) if holds_none(&e) => return Rejoin::Skip,
             Err(e) => {
                 log(&format!("re-join: the arcade's copy not asked for ({e})"));
                 return Rejoin::Failed(e);
@@ -1586,6 +1675,26 @@ impl Guest {
             log(&format!("re-join: the marker stays ({e})"));
         }
         Rejoin::Pulled
+    }
+
+    /// After a PUT the desk refused: [`NotIn::Held`] when the arcade holds a copy under this card's token (one an
+    /// earlier visit left there with no marker here) or cannot say.
+    fn not_in(&self, why: String, log: &Log) -> NotIn {
+        match fetch(self.desk, self.arcade_aime, &self.code, "") {
+            Err(e) if holds_none(&e) => NotIn::Home(why),
+            Ok(_) => {
+                log(&format!(
+                    "club copy-in failed ({why}), and the arcade holds a copy: no game starts on it"
+                ));
+                NotIn::Held(why)
+            }
+            Err(e) => {
+                log(&format!(
+                    "club copy-in failed ({why}), and the arcade's copy could not be checked ({e})"
+                ));
+                NotIn::Held(why)
+            }
+        }
     }
 
     fn mark(&self, out: &Out) -> io::Result<()> {
