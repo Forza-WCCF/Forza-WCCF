@@ -684,7 +684,7 @@ impl Scrub {
     }
 }
 
-/// [`user_folders`] for a binary file: the NAME of every `X:\Users\NAME` turned into as many underscores, in 8-bit
+/// [`user_folders`] for a binary file: the NAME of every `\Users\NAME` ([`folder_name`]) turned into as many underscores, in 8-bit
 /// text and in UTF-16LE. It takes the 8.3 short name Windows writes in `TEMP` for a long or spaced folder
 /// (`ABCDEF~1`, #488), which no name of [`Scrub`] matches.
 fn blank_user_folders(mut data: Vec<u8>) -> Vec<u8> {
@@ -703,8 +703,9 @@ fn blank_user_folders(mut data: Vec<u8>) -> Vec<u8> {
     data
 }
 
-/// The bytes of NAME when an `X:\Users\NAME` starts at `i` in units of `w` bytes (1, or 2 for UTF-16LE); NAME ends
-/// as in [`user_folders`], or after 255 units (a folder name's limit).
+/// The bytes of NAME when a `\Users\NAME` starts at `i` in units of `w` bytes (1, or 2 for UTF-16LE), after any
+/// prefix (`C:`, `\Device\HarddiskVolume3`, `\\PC\C$`, none in `HOMEPATH`); NAME ends as in [`user_folders`], or
+/// after 255 units (a folder name's limit).
 fn folder_name(d: &[u8], i: usize, w: usize) -> Option<(usize, usize)> {
     let at = |k: usize| -> Option<u16> {
         let b = d.get(i + k * w..i + k * w + w)?;
@@ -724,11 +725,8 @@ fn folder_name(d: &[u8], i: usize, w: usize) -> Option<(usize, usize)> {
             .take_while(|&j| matches!(ascii(j), Some(b'\\' | b'/')))
             .count()
     };
-    if !ascii(0).is_some_and(|c| c.is_ascii_alphabetic()) || ascii(1) != Some(b':') {
-        return None;
-    }
-    let a = seps(2);
-    let u = 2 + a;
+    let a = seps(0);
+    let u = a;
     if a == 0 || !(0..5).all(|j| ascii(u + j).map(|c| c.to_ascii_lowercase()) == Some(b"users"[j]))
     {
         return None;
@@ -1712,13 +1710,16 @@ mod tests {
             pc: "DESKTOP-1".into(),
             folders: true,
         };
-        let text = "TEMP=C:\\Users\\ABCDEF~1\\AppData\\Local\\Temp\0d:/users/Other.Pc/x\0";
+        // drive-less forms too: an NT handle name, HOMEPATH, a UNC path
+        let text = "TEMP=C:\\Users\\ABCDEF~1\\AppData\\Local\\Temp\0d:/users/Other.Pc/x\0\
+                    \\Device\\HarddiskVolume3\\Users\\DEVNAM~1\\x\0HOMEPATH=\\Users\\Homename\0\
+                    \\\\PC\\C$\\Users\\Uncname\\y\0";
         let dump = [utf8(text), utf16(text)].map(Option::unwrap).concat();
         let out = scrub.blank(dump.clone());
         assert_eq!(out.len(), dump.len());
         let encs: [Enc; 2] = [utf8, utf16];
         for enc in encs {
-            for name in ["ABCDEF~1", "Other.Pc"] {
+            for name in ["ABCDEF~1", "Other.Pc", "DEVNAM~1", "Homename", "Uncname"] {
                 assert!(holds(&dump, name, enc) && !holds(&out, name, enc), "{name}");
             }
             assert!(holds(&out, "\\AppData\\Local\\Temp", enc) && holds(&out, "/x", enc));
