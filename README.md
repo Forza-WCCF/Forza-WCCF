@@ -11,7 +11,7 @@ The game is not included. You need your own copy of the game files.
 
 ## Status
 
-The 2017–18 edition has full releases; the 2010–11 edition gets its first release later. Keep a backup of your saves.
+From 1.0.0 on, the 2017–18 edition gets full releases (the 0.x builds were pre-releases); the 2010–11 edition gets its first release later. Keep a backup of your saves.
 
 ## Install
 

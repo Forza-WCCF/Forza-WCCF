@@ -72,7 +72,7 @@ ONLINE
   Pick This PC to go back to your club on this PC.
 
 NOT IN THIS VERSION
-  - The VS ROOMS tab. Online VS is played in an arcade (see ONLINE).
+  - The VS ROOMS tab. To play a friend online, one of you hosts an arcade and shares its code (see ONLINE).
   - Career mode.
   - A render scale.
 
