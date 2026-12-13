@@ -16,7 +16,11 @@
 //! without the message file: control only asks whether it still runs (GetExitCodeProcess, sub_496080) and talks to it
 //! through the "GmSyncCom" shared memory, which then stays unanswered. A failed start is no way out: control reports
 //! it as error 2060 ("GmSync createCoProcess failed!"). GMSYNC_DOWNLOAD_DISABLE in its settings does not help either:
-//! control reads it into its options (sub_49EE90) but nothing tests it before that start.
+//! control reads it into its options (sub_49EE90) but nothing tests it before that start. Control asks GmSync for a
+//! download (sub_456D80 sets GmSyncCom byte 0) only when the server's sync version (GAME_CTRL +14,543, a string) is
+//! set and differs from Y:/GmSync/download.list; the game-server stand-in leaves it empty, so control logs "GmSync:
+//! Already Latest Version" and its 5 s minimum in state 0 (sub_455AD0) is the same as with the original running. The
+//! 2010-11 programs never name GmSync.exe (no such string in them), so this changes nothing there.
 
 /// The program a CreateProcessA starts, by its name after the last backslash (of the application name, else of the
 /// command line), when it is one the hook answers itself: logowin.exe or GmSync.exe.
@@ -155,6 +159,44 @@ mod hook {
             }); // the server closes hThread at once
         }
         1
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// #464: the hook answers control's start of GmSync.exe without calling the real CreateProcessA (REAL is unset
+        /// here: a call through it panics in an extern "system" fn, which aborts the test).
+        #[test]
+        fn gmsync_never_reaches_windows() {
+            let mut cmd = *b"GmSync.exe\0";
+            // SAFETY: a zeroed PROCESS_INFORMATION is valid; the hook fills it
+            let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+            use std::ptr::null;
+            // SAFETY: control's call shape (sub_495EC0): no application name, a writable NUL-terminated command line
+            let ok = unsafe {
+                hook_create_process_a(
+                    null(),
+                    cmd.as_mut_ptr(),
+                    null(),
+                    null(),
+                    0,
+                    0,
+                    null(),
+                    null(),
+                    null(),
+                    &mut pi,
+                )
+            };
+            assert_eq!(ok, 1);
+            assert!(!pi.hProcess.is_null() && !pi.hThread.is_null());
+            assert_eq!(pi.dwProcessId, 0);
+            // SAFETY: the handles the hook just made
+            unsafe {
+                CloseHandle(pi.hProcess);
+                CloseHandle(pi.hThread);
+            }
+        }
     }
 }
 
