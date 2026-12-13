@@ -267,6 +267,9 @@ fn game_ctrl_carries_the_clients_defaults() {
         (5_000, 250_000, 26, 1)
     );
     assert!(body[8..16].iter().all(|b| *b == 0), "date and time stay 0");
+    // #464: the GmSync sync version (GAME_CTRL +14,543, a string; control sub_455AD0) stays empty, so control never
+    // asks GmSync.exe, which the hook answers in-process, for a download it would then wait on in state 0 for good
+    assert_eq!(body[16 + 14_543], 0, "no GmSync download asked");
     // the Universal Cup: scheduling on (payload +1,188 = GAME_CTRL 1172; without it control 0x462820 never counts a
     // cup held and the Universal Championship never follows), 9-minute slots, 20 minutes, and the four open times
     assert_eq!(
