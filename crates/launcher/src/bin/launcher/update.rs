@@ -508,8 +508,8 @@ fn install(top: &Path, dir: &Path, work: &Path, replace: impl FnOnce() -> Result
 }
 
 /// At the start: the Launcher.exe.old an earlier update left, and the launchers an earlier kit had that this one replaced (a kit
-/// unzipped by hand over an older one).
-pub fn tidy(kit: &Kit) {
+/// unzipped by hand over an older one).  Returns the UPDATE note for a copy a crash or power loss cut off ([`cut_off`]).
+pub fn tidy(kit: &Kit) -> Option<String> {
     if let Ok(me) = env::current_exe() {
         for l in tidy_beside(&me) {
             log(&format!("update: {l}"));
@@ -538,6 +538,48 @@ pub fn tidy(kit: &Kit) {
             let _ = fs::remove_file(kit.dir().join(f));
         }
     }
+    cut_off(kit.dir())
+}
+
+/// A copy over the kit folder `dir` that a crash or power loss cut off (#460): data\update\old still holds files the
+/// copy moved aside, and kit files are not the ones files.sha256 lists (a rollback or a finished update removes
+/// data\update).  The UPDATE note that says so, and the files in the log; None while another program from the kit
+/// folder runs (its update may still be copying).
+fn cut_off(dir: &Path) -> Option<String> {
+    if !dir.join(r"data\update\old").is_dir() || forza::procs::running_from(dir).is_some() {
+        return None;
+    }
+    let list = fs::read_to_string(dir.join("files.sha256")).ok()?;
+    let off = off_list(dir, &listed(&list));
+    let first = off.first()?;
+    log(&format!(
+        "update: a copy was cut off: {} kit files are not the listed ones ({first}, ...)",
+        off.len()
+    ));
+    Some(t("launcher.msg_update_cut_off"))
+}
+
+/// files.sha256's lines: (lower-case hash, path).
+fn listed(list: &str) -> Vec<(String, &str)> {
+    list.trim_start_matches('\u{feff}')
+        .lines()
+        .filter_map(|l| l.trim().split_once("  ").map(|(h, f)| (h.to_ascii_lowercase(), f)))
+        .collect()
+}
+
+/// The files `listed` names in `dir` that are not as listed; Launcher.exe (the swap's) and data\ (the player's, an
+/// update leaves it) aside.
+fn off_list<'a>(dir: &Path, listed: &[(String, &'a str)]) -> Vec<&'a str> {
+    let data = |f: &str| f.split('\\').next().is_some_and(|c| c.eq_ignore_ascii_case("data"));
+    listed
+        .iter()
+        .filter(|(h, f)| {
+            !f.eq_ignore_ascii_case("Launcher.exe")
+                && !data(f)
+                && forza::apply::sha256_of(&dir.join(f)).ok().as_ref() != Some(h)
+        })
+        .map(|(_, f)| *f)
+        .collect()
 }
 
 /// The swap's leftovers, the `Launcher.exe.old` beside `me`, the running Launcher.exe, and the
@@ -582,11 +624,7 @@ fn finish_swap(me: &Path) -> Option<io::Result<()>> {
         return None; // a renamed copy is not the kit's Launcher
     }
     let list = fs::read_to_string(dir.join("files.sha256")).ok()?;
-    let listed: Vec<(String, &str)> = list
-        .trim_start_matches('\u{feff}')
-        .lines()
-        .filter_map(|l| l.trim().split_once("  ").map(|(h, f)| (h.to_ascii_lowercase(), f)))
-        .collect();
+    let listed = listed(&list);
     let launcher = |f: &str| f.eq_ignore_ascii_case("Launcher.exe");
     let want = &listed.iter().find(|(_, f)| launcher(f))?.0;
     let work = dir.join("data").join("update");
@@ -600,13 +638,8 @@ fn finish_swap(me: &Path) -> Option<io::Result<()>> {
         return None;
     }
     // a kill during the copy leaves the new files.sha256 over a half-copied kit: the new Launcher goes only onto the
-    // whole new kit (data\ is the player's, an update leaves it)
-    let data = |f: &str| f.split('\\').next().is_some_and(|c| c.eq_ignore_ascii_case("data"));
-    let off: Vec<&str> = listed
-        .iter()
-        .filter(|(h, f)| !launcher(f) && !data(f) && sha(&dir.join(f)).as_ref() != Some(h))
-        .map(|(_, f)| *f)
-        .collect();
+    // whole new kit
+    let off = off_list(dir, &listed);
     if let Some(first) = off.first() {
         let e = format!(
             "{} kit files are not the listed ones ({first}, ...): the old Launcher.exe stays",
@@ -1485,6 +1518,42 @@ mod tests {
         assert!(
             !staged.exists() && !t.path().join(r"data\update").exists(),
             "data\\update goes after the swap"
+        );
+    }
+
+    /// #460: a copy a crash or power loss cut off (data\update\old still there, kit files not the listed ones) is the
+    /// UPDATE note that asks for UPDATE again; a whole kit, or one with no copy left over, is not.
+    #[test]
+    fn a_copy_cut_off_by_a_crash_is_the_update_note() {
+        let _globals = crate::text::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::text::set(forza_ui::Lang::En);
+        let t = crate::scratch();
+        let script = t.path().join(r"scripts\run.cmd");
+        stage(t.path(), b"the running launcher", b"the new launcher");
+        fs::write(&script, b"the old script").unwrap();
+        let listed = format!(
+            "{}  scripts\\run.cmd\r\n{}  data\\keys.txt\r\n",
+            sum(b"the new script"),
+            sum(b"mine")
+        );
+        fs::write(t.path().join("files.sha256"), listed).unwrap();
+        assert_eq!(
+            cut_off(t.path()),
+            None,
+            "no copy left over: an update that stopped before it copied"
+        );
+        fs::create_dir_all(t.path().join(r"data\update\old")).unwrap();
+        assert_eq!(
+            cut_off(t.path()).as_deref(),
+            Some("The last update stopped before every file was copied. Run UPDATE again.")
+        );
+        fs::write(&script, b"the new script").unwrap();
+        assert_eq!(
+            cut_off(t.path()),
+            None,
+            "every file is in: data\\ and Launcher.exe do not count"
         );
     }
 
