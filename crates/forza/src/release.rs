@@ -88,6 +88,12 @@ mod tests {
         assert!(e.contains("no line for other.zip"), "{e}");
     }
 
+    /// A build carrying the placeholder would refuse every update.
+    #[test]
+    fn the_built_in_release_key_decodes() {
+        assert!(minisign_verify::PublicKey::decode(super::UPDATE_KEY).is_ok());
+    }
+
     /// Whoever can replace the release's assets puts their package's hash in the list: the signature no longer fits.
     #[test]
     fn a_changed_list_or_another_key_is_refused() {
