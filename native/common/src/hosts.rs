@@ -351,27 +351,60 @@ fn hooks() -> [Hook; 6] {
 }
 
 /// Points the program's imports of the resolvers at the checks, which log through `log`; returns the summary line
-/// (`publisher hosts hooked in: gethostbyname=1 ...`, 0 = not imported or not patched). 1 says the slot was rewritten,
-/// not that calls go through it: only a `blocked publisher host` line proves the block.
+/// (`publisher hosts hooked in: gethostbyname=1 ...`, 0 = not imported, failed = imported but not patched). 1 says the
+/// slot was rewritten, not that calls go through it: only a `blocked publisher host` line proves the block.
 pub fn install(log: fn(&str)) -> String {
     let _ = LOG.set(log);
-    format!("publisher hosts hooked in: {}", patch(&hooks(), &REAL))
+    let names = hooks().map(|h| h.1);
+    let (Ok(list) | Err((list, _))) = summary(&names, &patch(&hooks(), &REAL));
+    format!("publisher hosts hooked in: {list}")
 }
 
-/// Points the program's imports of `connect` and `sendto` at the address checks, which log through `log`; returns the
-/// summary line (`publisher addresses hooked in: connect=1 sendto=1`, 0 = not imported or not patched).
-pub fn install_addresses(log: fn(&str)) -> String {
+/// Points the program's imports of `connect` and `sendto` at the address checks, which log through `log`. Ok is the
+/// summary line (`publisher addresses hooked in: connect=1 sendto=1`, 0 = not imported); Err the line to log before
+/// the program is refused (fail closed, #464) when it imports one of them but its slot could not be patched, so its
+/// calls would reach the publisher's addresses unchecked.
+pub fn install_addresses(log: fn(&str)) -> Result<String, String> {
     let _ = LOG.set(log);
-    format!(
-        "publisher addresses hooked in: {}",
-        patch(&addr_hooks(), &REAL_ADDR)
-    )
+    let names = addr_hooks().map(|h| h.1);
+    match summary(&names, &patch(&addr_hooks(), &REAL_ADDR)) {
+        Ok(list) => Ok(format!("publisher addresses hooked in: {list}")),
+        Err((list, failed)) => Err(format!(
+            "REFUSED: {failed} imported but not hooked, the publisher's addresses would be reachable; the program \
+             does not start (publisher addresses hooked in: {list})"
+        )),
+    }
+}
+
+/// [`patch`]'s outcome for one hook: None = not imported, Some(true) = patched, Some(false) = imported, not patched.
+type Outcome = Option<bool>;
+
+/// `name=1|0|failed` for each hook; Err also names the failed ones.
+fn summary(names: &[&CStr], outcomes: &[Outcome]) -> Result<String, (String, String)> {
+    let mut list = Vec::new();
+    let mut failed = Vec::new();
+    for (n, o) in names.iter().zip(outcomes) {
+        let n = n.to_string_lossy();
+        match o {
+            Some(true) => list.push(format!("{n}=1")),
+            None => list.push(format!("{n}=0")),
+            Some(false) => {
+                list.push(format!("{n}=failed"));
+                failed.push(n.into_owned());
+            }
+        }
+    }
+    if failed.is_empty() {
+        Ok(list.join(" "))
+    } else {
+        Err((list.join(" "), failed.join(" and ")))
+    }
 }
 
 /// Points the main program's import of each of `hooks` at its hook, the original kept in `real` at the same index;
-/// returns `name=1` (patched) or `name=0` for each.
-fn patch(hooks: &[Hook], real: &[AtomicUsize]) -> String {
-    let mut done = vec![false; hooks.len()];
+/// returns each one's [`Outcome`].
+fn patch(hooks: &[Hook], real: &[AtomicUsize]) -> Vec<Outcome> {
+    let mut out: Vec<Outcome> = vec![None; hooks.len()];
     // SAFETY: the process's main module, loaded for its whole life
     let exe = unsafe {
         windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) as *const u8
@@ -379,10 +412,9 @@ fn patch(hooks: &[Hook], real: &[AtomicUsize]) -> String {
     // SAFETY: `exe` is loaded for the process's life
     for d in unsafe { crate::imports(exe) } {
         let dll = d.name().to_bytes();
-        for ((want, name, ordinal, hook), (done, real)) in
-            hooks.iter().zip(done.iter_mut().zip(real))
+        for ((want, name, ordinal, hook), (out, real)) in hooks.iter().zip(out.iter_mut().zip(real))
         {
-            if *done || !dll.eq_ignore_ascii_case(want.as_bytes()) {
+            if *out == Some(true) || !dll.eq_ignore_ascii_case(want.as_bytes()) {
                 continue;
             }
             let slot = d
@@ -393,17 +425,12 @@ fn patch(hooks: &[Hook], real: &[AtomicUsize]) -> String {
                 // kept before the slot points at the hook
                 unsafe {
                     real.store(slot.read(), Relaxed);
-                    *done = crate::redirect(slot, *hook).is_some();
+                    *out = Some(crate::redirect(slot, *hook).is_some());
                 }
             }
         }
     }
-    let list: Vec<String> = hooks
-        .iter()
-        .zip(done)
-        .map(|((_, n, _, _), ok)| format!("{}={}", n.to_string_lossy(), u8::from(ok)))
-        .collect();
-    list.join(" ")
+    out
 }
 
 #[cfg(test)]
@@ -498,6 +525,28 @@ mod tests {
         }
         assert_eq!(blocked_dest(&v6(Ipv6Addr::LOCALHOST, 20050)), None);
         assert_eq!(blocked_dest(&[]), None);
+    }
+
+    /// #464: an import found but not patched fails closed; one not imported at all does not (no call can go through it).
+    #[test]
+    fn an_unpatched_import_is_refused() {
+        let names = [c"connect", c"sendto"];
+        assert_eq!(
+            summary(&names, &[Some(true), Some(true)]),
+            Ok("connect=1 sendto=1".to_owned())
+        );
+        assert_eq!(
+            summary(&names, &[None, Some(true)]),
+            Ok("connect=0 sendto=1".to_owned())
+        );
+        assert_eq!(
+            summary(&names, &[Some(false), Some(true)]),
+            Err(("connect=failed sendto=1".to_owned(), "connect".to_owned()))
+        );
+        assert_eq!(
+            summary(&names, &[Some(false), Some(false)]).map_err(|e| e.1),
+            Err("connect and sendto".to_owned())
+        );
     }
 
     static LOGGED: AtomicUsize = AtomicUsize::new(0);
