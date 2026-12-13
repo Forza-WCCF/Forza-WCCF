@@ -11,7 +11,7 @@ The game is not included. You need your own copy of the game files.
 
 ## Status
 
-Version 0.x, alpha. The 2017–18 test builds come first. Expect bugs, and keep a backup of your saves.
+The 2017–18 edition has full releases; the 2010–11 edition gets its first release later. Keep a backup of your saves.
 
 ## Install
 
@@ -42,7 +42,7 @@ Third-party parts keep their own licenses; see [CREDITS.md](CREDITS.md).
 Forza-WCCF è un insieme di strumenti della community per giocare alla tua copia di World Club Champion Football
 (edizioni 2010–11 e 2017–18) su un PC Windows. Il gioco non è incluso: servono i file della tua copia.
 
-È una versione alpha (0.x): arrivano prima le build di prova della 2017–18, e ci saranno bug. Scarica lo ZIP della tua
+L'edizione 2017–18 ha versioni complete; la 2010–11 avrà la sua prima versione più avanti. Scarica lo ZIP della tua
 edizione da [Releases](../../releases), avvia `Launcher.exe` e scegli la cartella del gioco; il README dentro lo ZIP
 spiega il resto. Per segnalare un problema, premi SAVE LOGS nel pannello e allega il file a una
 [issue su GitHub](../../issues). Puoi scrivere in italiano.
@@ -52,7 +52,7 @@ spiega il resto. Per segnalare un problema, premi SAVE LOGS nel pannello e alleg
 Forza-WCCF は、お手持ちの World Club Champion Football（2010–11 版と 2017–18 版）を Windows PC で遊ぶための
 コミュニティ製ツールです。ゲーム本体は含まれていません。ご自身のゲームファイルが必要です。
 
-現在はアルファ版（0.x）で、2017–18 版のテストビルドから公開します。不具合があることを前提にお使いください。
+2017–18 版は正式リリースです。2010–11 版の最初のリリースは後日になります。
 [Releases](../../releases) からお使いの版の ZIP をダウンロードし、`Launcher.exe` を起動してゲームフォルダーを
 選んでください。詳しくは ZIP 内の README を参照してください。不具合は、パネルの SAVE LOGS で保存したファイルを
 [GitHub の Issue](../../issues) に添付して報告してください。日本語でも大丈夫です。

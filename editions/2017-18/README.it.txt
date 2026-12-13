@@ -1,8 +1,8 @@
-Forza-WCCF 2017-18 (alpha)
-==========================
+Forza-WCCF 2017-18
+==================
 (English: README.txt - 日本語: README.ja.txt)
 
-Alpha: si gioca, ma non è finita e servono tester. Leggete prima NON C'È IN QUESTA ALPHA e PROBLEMI NOTI.
+Leggete prima NON C'È IN QUESTA VERSIONE e PROBLEMI NOTI.
 
 COS'È
   World Club Champion Football 2017-18 su un solo PC Windows, con un posto, dai vostri file di gioco. Il VS online
@@ -76,7 +76,8 @@ ONLINE
   più ritardo. Online ogni carta ha il proprio Aime ID, quindi due case non condividono mai un club.
   Scegliete Questo PC per tornare al vostro club su questo PC.
 
-NON C'È IN QUESTA ALPHA
+NON C'È IN QUESTA VERSIONE
+  - La scheda STANZE VS. Il VS online si gioca in una sala (vedi ONLINE).
   - La modalità carriera.
   - La scala di rendering.
 
