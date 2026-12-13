@@ -27,10 +27,18 @@ Each guard covers the IP-helper calls listed here. It is not a general sandbox.
   `native/common/src/hosts.rs`: the control's built-in game server) as a destination of `connect` (error
   `WSAECONNREFUSED`) and `sendto` (`WSAEHOSTUNREACH`), IPv4 and IPv4-mapped IPv6. Every other address passes:
   loopback, the LAN, the local stand-ins and the project's own servers. This check is 2017–18 only. `wccfnet.log` has,
-  once per program, `pid=<pid> publisher addresses hooked in: connect=1 sendto=1` (1 = hooked, 0 = not imported or
-  not patched) and, the first time a program tries a blocked address,
+  once per program, `pid=<pid> publisher addresses hooked in: connect=1 sendto=1` (1 = hooked, 0 = not imported) and,
+  the first time a program tries a blocked address,
   `pid=<pid> blocked publisher address <a.b.c.d>:<port> (connect|sendto), later attempts refused unlogged`; later
   attempts at the same address from the same program are refused without a line.
+- The host and address block covers the main program's own import table only: its name lookups (`gethostbyname`,
+  `getaddrinfo`, `DnsQuery_A`), its WinInet `InternetOpenA`, `InternetOpenUrlA` and `InternetConnectA`, and its
+  `connect` and `sendto`. A program that imports `connect` or `sendto` but whose import could not be pointed at the
+  check does not start: `wccfnet.dll` fails to load and `wccfnet.log` has `REFUSED: <call> imported but not hooked`.
+  Not covered: calls through `GetProcAddress`, calls from the program's other DLLs, and child programs, which do not
+  import `wccfnet.dll`. The control program starts one child at every boot, `GmSync.exe` (a file downloader); the hook
+  (`bin\winmm.dll`, `native/hook/src/logowin.rs`) answers that start itself as it does logowin.exe's, so the original
+  never runs; its log has `GmSync.exe: not started, outside the guard`.
 - `wccfnet.dll` also keeps the 2017–18 client's window hidden through the boot screens (seat 1 and the projector, the
   client studied only): it points the program's `ShowWindow` import at itself, holds the one first show of the game
   window and puts the import back at once; every other call passes through, and a check that fails leaves the import
