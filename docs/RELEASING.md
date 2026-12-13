@@ -30,24 +30,29 @@
   because rustc takes the CRT's lib directories from its own detection of the newest MSVC, not from PATH. A hash
   recorded here therefore still differs between a build PC and the runner, so `editions/2017-18/fpr_emu.sha256` freezes
   the published file instead of comparing builds (see "Antivirus verdicts").
-- 0.x means alpha: features missing, bugs expected. The count restarted from 7.0.0 at **0.2.0**, because the installer
+- 1.0.0 is Release 1, the first full release: 2017-18 only (2010-11 gets its own first release later). Its online is
+  the arcades, room codes, LAN and the hourly cup; the VS ROOMS tab stays hidden (`VS_LOBBY = false`,
+  `crates/forza-ui/src/lobby.rs`). Its gates: the two-PC lines of #314 and a one-PC guarded batch. The 4-player
+  arcade, the M3 NAT soak and #317 come after 1.0.0.
+- 0.x builds were alphas (GitHub pre-releases). The count restarted from 7.0.0 at **0.2.0**, because the installer
   already published `v0.1.0` and `v0.1.1`.
-- Each test build with new features or a batch of fixes raises the minor number (0.2.0, 0.3.0, …). A rebuild of a
-  published build that only fixes it raises the patch number (0.2.1). 1.0.0 is Release 1 (both editions, no Python in
-  the ZIPs, the online lobby).
+- Each release with new features or a batch of fixes raises the minor number (1.1.0, 1.2.0, …). A rebuild of a
+  published release that only fixes it raises the patch number (1.0.1). A version with a pre-release part (`1.1.0-rc.1`,
+  a test build `0.9.0-cat.1`) is a GitHub pre-release.
 - `cargo xtask package 2017-18` on the commit tagged `v0.2.0` writes `Forza-WCCF-2017-18-0.2.0.zip` with `version.txt` =
   `kit-0.2.0`. `--name` changes only the file name.
 - A change of the `forza` or `forza-ui` version also changes its entry in `crates/installer/THIRD-PARTY-LICENSES.json`;
   `cargo xtask check` fails until they match.
 
-## Alpha builds for players
+## Releases for players
 
-- 2017-18 only, as a GitHub **pre-release** of this repository with the ZIP and the installer.
+- 2017-18 only, as a GitHub **release** of this repository with the ZIP and the installer (a **pre-release** when the
+  version has a pre-release part).
 - Before publishing: the [stability gate](#stability-gate) passes on the [candidate](#release-candidate) that gets
   tagged, and a maintainer approves the tag and the upload. Whether someone plays the candidate first is decided per
   release (0.7.0 shipped unplayed).
 - Release notes in English, Italian and Japanese, only in the GitHub release body (no CHANGES.txt in the ZIP), under the
-  headings `## English`, `## Italiano` and `## 日本語`: this is an alpha, what changed, known bugs, and how to report one
+  headings `## English`, `## Italiano` and `## 日本語`: what changed, known bugs, and how to report one
   (SAVE LOGS in the panel, then attach the file to a GitHub issue). The Launcher's UPDATE tab shows the section in the
   player's language (English when there is none), up to the `SHA-256 sums` line, as plain text with VIEW ON GITHUB.
 - Player feedback: GitHub issues, in English, Italian or Japanese.
@@ -117,7 +122,8 @@ working with released clients (CI and the loopback server test); otherwise it is
    version, then VirusTotal judges them again and `publish` makes the draft, whose notes name candidate run N. The
    whole run takes about 3 minutes. No candidate, an expired `dist` or a failed check fails job `candidate` within a
    minute with the reason, before any draft.
-8. `publish` uploads the release assets, titled `Forza-WCCF <x.y.z> (alpha, 2017-18)`: the candidate's `dist` without
+8. `publish` uploads the release assets, titled `Forza-WCCF <x.y.z> (2017-18)` (a version with a pre-release part:
+   `(alpha, 2017-18)` and the pre-release flag): the candidate's `dist` without
    `CHANGELOG.md` (the release notes are the changelog), with a `SHA256SUMS.txt` of exactly those files. It then
    compares GitHub's digest of every asset with the candidate's files and fails on any difference (`digest check ok`
    in the log and the job summary). An existing release for the tag fails the job before the upload: delete the old
@@ -203,7 +209,7 @@ The Launcher's UPDATE (both editions) reads this repository's releases from the 
   the tag without its `v` (`v0.4.0` -> `Forza-WCCF-2017-18-0.4.0.zip`). The installer's ZIP is never taken.
 - Versions compare as semver against `version.txt` (`kit-0.3.0`). A tag with a pre-release part (`v0.4.0-rc.1`) is a
   test build: listed, announced and marked newer only to a kit on a test build of the same series (`rc`). GitHub's
-  pre-release flag does not count, so alpha releases are offered.
+  pre-release flag does not count, so the 0.x alphas were offered too.
 - The ZIP must match its `<zip>.sha256` asset (`cargo xtask package` writes it), else GitHub's `digest` of the asset;
   with neither, or a mismatch, UPDATE changes nothing.
 - A release whose game files need the installer again: put `<!-- needs-installer -->` in the release notes. UPDATE then

@@ -1,8 +1,8 @@
 name: Release
 
 # A tag v<version> builds the installer ZIP and the 2017-18 ZIP, checks them on VirusTotal and opens a DRAFT
-# pre-release. A maintainer publishes it after someone has played the build. Run by hand (workflow_dispatch) it is a
-# dry run: build and VirusTotal, no release. The version comes from the tag (cargo xtask: `git describe`), no commit
+# release (a pre-release when the tag has a pre-release part, v1.1.0-rc.1). A maintainer publishes it after someone
+# has played the build. Run by hand (workflow_dispatch) it is a dry run: build and VirusTotal, no release. The version comes from the tag (cargo xtask: `git describe`), no commit
 # bumps it: v0.6.1 -> version.txt kit-0.6.1, the programs' version information and the file names.
 # A release candidate is a dispatch with `version` (on the `next` branch): its build succeeded and its files carry that
 # version, and the tag run on the same commit takes those files instead of building again (job candidate). A tag
@@ -401,7 +401,7 @@ jobs:
         with:
           name: virustotal
           path: vt
-      - name: Draft pre-release
+      - name: Draft release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
@@ -423,8 +423,11 @@ jobs:
           grep -v ' \*\?CHANGELOG\.md$' dist/SHA256SUMS.txt > up/SHA256SUMS.txt
           awk '{ name = $2; sub(/^\*/, "", name); print name }' up/SHA256SUMS.txt | while read -r n; do cp "dist/$n" up/; done
           V=${TAG#v}
-          gh release create "$TAG" --repo "$REPO" --draft --prerelease --verify-tag \
-            --title "Forza-WCCF $V (alpha, 2017-18)" --notes-file <(printf 'Draft: play the build before publishing. SHA-256 sums: SHA256SUMS.txt.\nFiles of candidate run https://github.com/%s/actions/runs/%s, not rebuilt.\n\n### VirusTotal\n\n' "$REPO" "$CAND"; cat vt/virustotal.md) up/*
+          # a tag with a pre-release part (v1.1.0-rc.1, a test cut v0.9.0-cat.1) drafts a pre-release; v1.0.0 a release
+          # (the tag check above allows no build metadata, so a "-" is always the pre-release part)
+          if [[ "$V" == *-* ]]; then pre=(--prerelease); title="Forza-WCCF $V (alpha, 2017-18)"; else pre=(); title="Forza-WCCF $V (2017-18)"; fi
+          gh release create "$TAG" --repo "$REPO" --draft "${pre[@]}" --verify-tag \
+            --title "$title" --notes-file <(printf 'Draft: play the build before publishing. SHA-256 sums: SHA256SUMS.txt.\nFiles of candidate run https://github.com/%s/actions/runs/%s, not rebuilt.\n\n### VirusTotal\n\n' "$REPO" "$CAND"; cat vt/virustotal.md) up/*
           # digest check: every asset GitHub holds is byte for byte the candidate's file, and nothing else is there
           gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[] | "\(.digest // "none" | sub("^sha256:"; "")) \(.name)"' | LC_ALL=C sort -k2 > got.txt
           (cd up && sha256sum -- *) | sed 's/ [ *]/ /' | LC_ALL=C sort -k2 > want.txt

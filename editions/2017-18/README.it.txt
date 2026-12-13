@@ -1,8 +1,8 @@
-Forza-WCCF 2017-18 (alpha)
-==========================
+Forza-WCCF 2017-18
+==================
 (English: README.txt - 日本語: README.ja.txt)
 
-Alpha: si gioca, ma non è finita e servono tester. Leggete prima NON C'È IN QUESTA ALPHA e PROBLEMI NOTI.
+Leggete prima NON C'È IN QUESTA VERSIONE e PROBLEMI NOTI.
 
 COS'È
   World Club Champion Football 2017-18 su un solo PC Windows, con un posto, dai vostri file di gioco. Il VS online
@@ -60,7 +60,7 @@ TASTI
 ONLINE
   1. In GIOCA scegliete Online. Aprite Indirizzo del server e scrivete l'indirizzo del server (HOST o HOST:PORTA). Il
      server del progetto accetta solo gli indirizzi della sua lista: chiedete a chi lo gestisce di aggiungere il
-     vostro. In SALE GIOCHI, APRI SALA apre una sala e ne mostra il codice; gli amici lo scrivono in Codice della sala,
+     vostro. In SALE, APRI SALA apre una sala e ne mostra il codice; gli amici lo scrivono in Codice della sala,
      oppure scelgono una sala dell'elenco e premono ENTRA. Nome della sala, sotto APRI SALA, è il nome che gli altri
      vedono nell'elenco.
   2. Per giocare con un amico, uno di voi usa APRI SALA e condivide il codice; l'altro lo scrive in Codice della sala e
@@ -76,7 +76,9 @@ ONLINE
   più ritardo. Online ogni carta ha il proprio Aime ID, quindi due case non condividono mai un club.
   Scegliete Questo PC per tornare al vostro club su questo PC.
 
-NON C'È IN QUESTA ALPHA
+NON C'È IN QUESTA VERSIONE
+  - La scheda STANZE VS. Per giocare online con un amico, uno di voi apre una sala e ne condivide il codice
+    (vedete ONLINE).
   - La modalità carriera.
   - La scala di rendering.
 

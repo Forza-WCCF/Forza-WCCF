@@ -1,8 +1,8 @@
-Forza-WCCF 2017-18 (alpha)
-==========================
+Forza-WCCF 2017-18
+==================
 (Italiano: README.it.txt - 日本語: README.ja.txt)
 
-Alpha: playable, unfinished, needs testers. Read NOT IN THIS ALPHA and KNOWN ISSUES first.
+Read NOT IN THIS VERSION and KNOWN ISSUES first.
 
 WHAT IT IS
   World Club Champion Football 2017-18 on one Windows PC, one seat, from your own game files. Online VS against
@@ -71,7 +71,8 @@ ONLINE
   with more delay. Online, every card has its own Aime ID, so two homes never share a club.
   Pick This PC to go back to your club on this PC.
 
-NOT IN THIS ALPHA
+NOT IN THIS VERSION
+  - The VS ROOMS tab. To play a friend online, one of you hosts an arcade and shares its code (see ONLINE).
   - Career mode.
   - A render scale.
 
