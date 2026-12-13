@@ -115,9 +115,12 @@ pub(crate) fn verify(file: &Path, expected: &str) -> Result<(), String> {
 }
 
 /// The release to announce: the highest version newer than `installed` (a test build only to a test build of its
-/// series: `launcher::release::is_newer`), the same rule as UPDATE's "(newer)"; the list's order does not count.
+/// series: `launcher::release::is_newer`), the same rule as UPDATE's "(newer)"; the list's order does not count.  A
+/// release UPDATE would refuse (no signed SHA256SUMS.txt, [`expected_hash`]) is not announced, so it cannot hide a signed
+/// one; a `needs-installer` release is, UPDATE sends the player to the installer.
 pub fn newest<'a>(list: &'a [Release], installed: &str) -> Option<&'a Release> {
     list.iter()
+        .filter(|r| r.needs_installer || (r.sums_url.is_some() && r.sig_url.is_some()))
         .filter(|r| launcher::release::is_newer(&r.tag, installed))
         .max_by_key(|r| launcher::release::parse(&r.tag))
 }
@@ -861,10 +864,23 @@ mod tests {
 
     fn tagged(tag: &str) -> Release {
         let json = format!(
-            r#"[{{"tag_name": "{tag}", "assets": [{{"name": "Forza-WCCF-2017-18-{}.zip", "browser_download_url": "https://a/z"}}]}}]"#,
+            r#"[{{"tag_name": "{tag}", "assets": [{{"name": "Forza-WCCF-2017-18-{}.zip", "browser_download_url": "https://a/z"}},
+                {{"name": "SHA256SUMS.txt", "browser_download_url": "https://a/s"}},
+                {{"name": "SHA256SUMS.txt.minisig", "browser_download_url": "https://a/m"}}]}}]"#,
             &tag[1..]
         );
         releases(&json, "2017-18").unwrap().remove(0)
+    }
+
+    /// #460: a newer release without a signed SHA256SUMS.txt (broken, or put there without the release key) is neither
+    /// announced nor chosen first; the signed one below it is.
+    #[test]
+    fn an_unsigned_newer_release_does_not_hide_the_signed_one() {
+        let mut unsigned = tagged("v1.0.2");
+        unsigned.sig_url = None;
+        let list = [unsigned, tagged("v1.0.1")];
+        assert_eq!(newest(&list, "kit-1.0.0").map(|r| r.tag.as_str()), Some("v1.0.1"));
+        assert_eq!(preselect(&list, "kit-1.0.0"), 1);
     }
 
     #[test]
