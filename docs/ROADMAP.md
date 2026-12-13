@@ -7,8 +7,9 @@ Rust. It started from `WCCF-Kit-1011` `main` (`b40b84a`, Kit 6) and took in `WCC
 release rules and the stability gate, [SAFETY.md](SAFETY.md) the rules for running the original programs, and
 [CONTRIBUTING.md](../CONTRIBUTING.md) the rules for a change.
 
-Status, 2026-11-15: version 0.7.3, alpha (GitHub pre-releases, 2017–18 first). Open work is in the GitHub issues;
-Release 1 (1.0.0) waits on the live gates in #314.
+Status, 2026-12-13: 0.x builds were alphas (GitHub pre-releases). Release 1 (1.0.0) is the first full release,
+2017–18 only; the 2010–11 edition gets its own first release later. Its online is the arcades, room codes, LAN and the
+hourly cup; the VS ROOMS tab stays hidden. Open work is in the GitHub issues.
 
 ## Done
 
@@ -49,7 +50,8 @@ Release 1 (1.0.0) waits on the live gates in #314.
 
 ## Next
 
-1. **Release 1 gates** (#314): the B7 live gates, the release gates and a play test.
+1. **Release 1 gates** (#314): the two-PC lines of #314 and a one-PC guarded batch. The 4-player arcade, the M3 NAT
+   soak and the translations (#317) come after 1.0.0.
 2. **Stand-in leftovers (2017–18)** (#316): rankings and points, SE purchases.
 3. **"My cards" collection mode:** Create-a-Team (PRs #233–#236).
 4. **Translations** (#317): countries, prefectures and leagues; the catalogue showing Italian club names.
