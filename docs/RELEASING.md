@@ -129,8 +129,10 @@ working with released clients (CI and the loopback server test); otherwise it is
    in the log and the job summary). An existing release for the tag fails the job before the upload: delete the old
    draft, then re-run it. The maintainer then replaces the draft's notes (`gh release edit v<x.y.z> --notes-file`). A
    file the local Defender scan flags comes off with `gh release delete-asset` together with the asset that contains
-   it (the installer EXE and the installer ZIP; a program in the 2017-18 ZIP takes that ZIP and its `.sha256`), and
-   `SHA256SUMS.txt` is uploaded again without their lines (`gh release upload --clobber`).
+   it (the installer EXE and the installer ZIP; a program in the 2017-18 ZIP takes that ZIP and its `.sha256`).
+   `SHA256SUMS.txt` and `SHA256SUMS.txt.minisig` stay as published, the deleted files' lines included: the list is
+   signed and the secret key exists only in the job, so an edited list fails every Launcher's and installer's check.
+   Never edit or re-upload them by hand.
 
 ## Stability gate
 
@@ -230,7 +232,8 @@ The Launcher's UPDATE (both editions) reads this repository's releases from the 
 Job publish in `release.yml` signs the `SHA256SUMS.txt` players get with minisign and uploads `SHA256SUMS.txt.minisig`
 beside it, on every tag (test cuts and `-rc` included). The secret key is the repository secret `MINISIGN_SECRET_KEY`
 (a minisign secret key file without a password); its public half is `crates/forza/src/update-key.pub`, built into the
-Launcher and the installer (`forza::release::UPDATE_KEY`). The job stops when the secret is missing or its signature
+Launcher and the installer (`forza::release::UPDATE_KEY`). The signature's trusted comment is
+`Forza-WCCF <tag> SHA256SUMS.txt`: both refuse a list signed for another tag. The job stops when the secret is missing or its signature
 does not check with that file, so no release ships with a key its own Launcher refuses. A new key: generate it with
 `minisign -G -W`, replace the secret and `update-key.pub` together; kits built with the old key can no longer update
 by UPDATE and need the installer.
