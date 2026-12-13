@@ -356,7 +356,7 @@ fn hooks() -> [Hook; 6] {
 pub fn install(log: fn(&str)) -> String {
     let _ = LOG.set(log);
     let names = hooks().map(|h| h.1);
-    let (Ok(list) | Err((list, _))) = summary(&names, &patch(&hooks(), &REAL));
+    let (Ok(list) | Err((list, _))) = summary(&names, &patch(&hooks(), &REAL, crate::redirect));
     format!("publisher hosts hooked in: {list}")
 }
 
@@ -367,7 +367,12 @@ pub fn install(log: fn(&str)) -> String {
 pub fn install_addresses(log: fn(&str)) -> Result<String, String> {
     let _ = LOG.set(log);
     let names = addr_hooks().map(|h| h.1);
-    match summary(&names, &patch(&addr_hooks(), &REAL_ADDR)) {
+    addresses_outcome(&names, &patch(&addr_hooks(), &REAL_ADDR, crate::redirect))
+}
+
+/// [`install_addresses`]' line from [`patch`]'s outcomes.
+fn addresses_outcome(names: &[&CStr], outcomes: &[Outcome]) -> Result<String, String> {
+    match summary(names, outcomes) {
         Ok(list) => Ok(format!("publisher addresses hooked in: {list}")),
         Err((list, failed)) => Err(format!(
             "REFUSED: {failed} imported but not hooked, the publisher's addresses would be reachable; the program \
@@ -401,9 +406,13 @@ fn summary(names: &[&CStr], outcomes: &[Outcome]) -> Result<String, (String, Str
     }
 }
 
-/// Points the main program's import of each of `hooks` at its hook, the original kept in `real` at the same index;
-/// returns each one's [`Outcome`].
-fn patch(hooks: &[Hook], real: &[AtomicUsize]) -> Vec<Outcome> {
+/// Points the main program's import of each of `hooks` at its hook through `redirect` ([`crate::redirect`]; tests pass
+/// one that fails), the original kept in `real` at the same index; returns each one's [`Outcome`].
+fn patch(
+    hooks: &[Hook],
+    real: &[AtomicUsize],
+    redirect: unsafe fn(*mut usize, usize) -> Option<usize>,
+) -> Vec<Outcome> {
     let mut out: Vec<Outcome> = vec![None; hooks.len()];
     // SAFETY: the process's main module, loaded for its whole life
     let exe = unsafe {
@@ -425,7 +434,7 @@ fn patch(hooks: &[Hook], real: &[AtomicUsize]) -> Vec<Outcome> {
                 // kept before the slot points at the hook
                 unsafe {
                     real.store(slot.read(), Relaxed);
-                    *out = Some(crate::redirect(slot, *hook).is_some());
+                    *out = Some(redirect(slot, *hook).is_some());
                 }
             }
         }
@@ -546,6 +555,33 @@ mod tests {
         assert_eq!(
             summary(&names, &[Some(false), Some(false)]).map_err(|e| e.1),
             Err("connect and sendto".to_owned())
+        );
+    }
+
+    /// #464: [`patch`] reports an import it found but could not point at its hook as `Some(false)`, and
+    /// [`install_addresses`]' line for that is the refusal (wccfnet's DllMain then returns 0). The test program's own
+    /// kernel32 imports stand in for ws2_32's; the failing redirect leaves every slot as it is.
+    #[test]
+    fn a_found_import_whose_slot_cannot_be_written_is_refused() {
+        unsafe fn fails(_: *mut usize, _: usize) -> Option<usize> {
+            None
+        }
+        let hooks: [Hook; 2] = [
+            ("kernel32.dll", c"GetLastError", None, 0),
+            ("kernel32.dll", c"NoSuchCallAnywhere", None, 0),
+        ];
+        let real = [AtomicUsize::new(0), AtomicUsize::new(0)];
+        let outcomes = patch(&hooks, &real, fails);
+        assert_eq!(outcomes, [Some(false), None]);
+        let names = hooks.map(|h| h.1);
+        let refused = addresses_outcome(&names, &outcomes).unwrap_err();
+        assert!(
+            refused.starts_with("REFUSED: GetLastError imported but not hooked"),
+            "{refused}"
+        );
+        assert!(
+            refused.ends_with("GetLastError=failed NoSuchCallAnywhere=0)"),
+            "{refused}"
         );
     }
 
