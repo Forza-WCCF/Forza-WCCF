@@ -552,8 +552,14 @@ fn cut_off(dir: &Path) -> Option<String> {
     if !dir.join(r"data\update\old").is_dir() || forza::procs::running_from(dir).is_some() {
         return None;
     }
-    let list = fs::read_to_string(dir.join("files.sha256")).ok()?;
-    let off = off_list(dir, &listed(&list));
+    // the copy moves files.sha256 aside before it writes the new one: none, or an empty one, is a cut too
+    let list = fs::read_to_string(dir.join("files.sha256")).unwrap_or_default();
+    let listed = listed(&list);
+    if listed.is_empty() {
+        log("update: a copy was cut off: files.sha256 is missing or empty");
+        return Some(t("launcher.msg_update_cut_off"));
+    }
+    let off = off_list(dir, &listed);
     let first = off.first()?;
     log(&format!(
         "update: a copy was cut off: {} kit files are not the listed ones ({first}, ...)",
@@ -1588,6 +1594,11 @@ mod tests {
             None,
             "every file is in: data\\ and Launcher.exe do not count"
         );
+        // cut while files.sha256 itself was being replaced: moved aside, the new one not (fully) written
+        fs::write(t.path().join("files.sha256"), b"").unwrap();
+        assert!(cut_off(t.path()).is_some(), "an empty files.sha256");
+        fs::remove_file(t.path().join("files.sha256")).unwrap();
+        assert!(cut_off(t.path()).is_some(), "no files.sha256");
     }
 
     /// While another program from the kit folder runs (its update may still be copying), the start finishes no swap.
