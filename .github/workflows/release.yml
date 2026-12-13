@@ -438,7 +438,9 @@ jobs:
           # builds in, so a release whose Launcher would refuse its own update stops here
           [ -n "$MINISIGN_SECRET_KEY" ] || { echo "::error::the MINISIGN_SECRET_KEY secret is missing"; exit 1; }
           key="$RUNNER_TEMP/release.key"
+          trap 'rm -f "$key"' EXIT # also when minisign fails
           (umask 077; printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key")
+          # the trusted comment names the tag: the Launcher and the installer refuse the list beside another tag
           minisign -S -s "$key" -m up/SHA256SUMS.txt -x up/SHA256SUMS.txt.minisig -t "Forza-WCCF $TAG SHA256SUMS.txt" < /dev/null
           rm -f "$key"
           minisign -V -p src/crates/forza/src/update-key.pub -m up/SHA256SUMS.txt -x up/SHA256SUMS.txt.minisig || {

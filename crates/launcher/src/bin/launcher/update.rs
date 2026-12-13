@@ -90,7 +90,7 @@ fn expected_hash(r: &Release, key: &str, get: impl Fn(&str) -> Result<String, St
             r.tag
         ));
     };
-    forza::release::signed_sum(key, &get(sums)?, &get(sig)?, &r.zip_name)
+    forza::release::signed_sum(key, &get(sums)?, &get(sig)?, &r.zip_name, &r.tag)
 }
 
 /// The file's SHA-256 is `expected`, hashed as it is read.
@@ -793,6 +793,23 @@ mod tests {
         // the release key of a build is not the test key: the test list is refused there too
         let (r, get) = signed(forza::release::test_signed::SUMS);
         assert!(expected_hash(&r, forza::release::UPDATE_KEY, get).is_err());
+    }
+
+    /// #460: an older release's signed list and ZIP put up under a higher tag: the signed comment names the old tag.
+    #[test]
+    fn another_releases_signed_list_is_refused() {
+        let (mut r, _) = signed(forza::release::test_signed::SUMS);
+        let serve = |u: &str| match u {
+            "https://a/sums" => Ok(forza::release::test_signed::SUMS.to_owned()),
+            _ => Ok(forza::release::test_signed::SIG_V079.to_owned()),
+        };
+        let e = expected_hash(&r, forza::release::test_signed::KEY, serve).unwrap_err();
+        assert!(e.contains("signed for another release"), "{e}");
+        r.tag = "v0.7.9".to_owned();
+        assert_eq!(
+            expected_hash(&r, forza::release::test_signed::KEY, serve),
+            Ok("a".repeat(64))
+        );
     }
 
     /// A release from before signed updates (0.7.x) is still listed, and refused with the reason for the log.

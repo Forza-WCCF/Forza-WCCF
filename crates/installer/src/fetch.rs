@@ -15,14 +15,16 @@ pub const PREFIX_1718: &str = "Forza-WCCF-2017-18-";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Package {
-    /// "0.2.0": the zip's name between the prefix and ".zip".
+    /// "v0.2.0": the release's tag; its signed SHA256SUMS.txt names it.
+    pub tag: String,
+    /// "0.2.0": the zip's name between the prefix and ".zip", the tag without its `v`.
     pub version: String,
     pub zip_name: String,
     pub zip_url: String,
     pub zip_size: u64,
     pub sums_url: String,
-    /// SHA256SUMS.txt.minisig, the release key's signature on SHA256SUMS.txt: none on a release before 0.8.
-    pub sig_url: Option<String>,
+    /// SHA256SUMS.txt.minisig, the release key's signature on SHA256SUMS.txt.
+    pub sig_url: String,
 }
 
 fn https(a: &Value) -> Option<String> {
@@ -30,9 +32,11 @@ fn https(a: &Value) -> Option<String> {
     u.starts_with("https://").then(|| u.to_owned())
 }
 
-/// The newest non-draft release by version that has `<prefix>*.zip` and SHA256SUMS.txt.  A test build (a tag with a
-/// pre-release part, `forza::release::is_test`) is skipped, as the Launcher's UPDATE skips it; GitHub's own prerelease
-/// flag does not count.  A tag that is no version is skipped too.
+/// The newest non-draft release by version that has `<prefix><tag without v>.zip` (the tag's own package, as the
+/// Launcher's UPDATE takes it), SHA256SUMS.txt and its signature: a release from before signed updates (0.7.x) is
+/// skipped, the installer could only refuse it.  A test build (a tag with a pre-release part,
+/// `forza::release::is_test`) is skipped, as the Launcher's UPDATE skips it; GitHub's own prerelease flag does not
+/// count.  A tag that is no version is skipped too.
 pub fn pick(json: &str, prefix: &str) -> Result<Package> {
     let list: Vec<Value> = serde_json::from_str(json).map_err(|e| E::Download {
         detail: format!("not a list of releases ({e})"),
@@ -45,28 +49,25 @@ pub fn pick(json: &str, prefix: &str) -> Result<Package> {
         };
         let assets = r["assets"].as_array().map_or(&[][..], |a| a);
         let name = |a: &Value| a["name"].as_str().unwrap_or("").to_owned();
-        let Some(zip) = assets.iter().find(|a| {
-            let n = name(a);
-            n.starts_with(prefix) && n.ends_with(".zip")
-        }) else {
-            continue;
-        };
-        let zip_name = name(zip);
+        let version = tag.strip_prefix('v').unwrap_or(tag).to_owned();
+        let zip_name = format!("{prefix}{version}.zip");
         let asset = |n: &str| assets.iter().find(|a| name(a) == n);
-        let (Some(zip_url), Some(sums_url)) = (https(zip), asset(SUMS).and_then(https)) else {
+        let (Some(zip), Some(sums_url), Some(sig_url)) = (
+            asset(&zip_name),
+            asset(SUMS).and_then(https),
+            asset(SUMS_SIG).and_then(https),
+        ) else {
             continue;
         };
-        let sig_url = asset(SUMS_SIG).and_then(https);
+        let Some(zip_url) = https(zip) else {
+            continue;
+        };
         if best.as_ref().is_none_or(|(b, _)| v > *b) {
-            let version = zip_name
-                .strip_prefix(prefix)
-                .and_then(|v| v.strip_suffix(".zip"))
-                .unwrap_or_default()
-                .to_owned();
             let zip_size = zip["size"].as_u64().unwrap_or(0);
             best = Some((
                 v,
                 Package {
+                    tag: tag.to_owned(),
                     version,
                     zip_name,
                     zip_url,
@@ -116,20 +117,17 @@ pub fn verify(path: &Path, want: &str) -> Result<()> {
 }
 
 /// The package's SHA-256: its line in SHA256SUMS.txt, trusted only once `key` (the release key) checks the signature
-/// beside it.  `get` downloads an asset's text.  A release from before signed updates is refused: whoever can replace a
-/// release's assets could replace both the package and its hash.
+/// beside it, for this release's tag.  `get` downloads an asset's text.  Whoever can replace a release's assets could
+/// replace both the package and its hash, but not sign the list.
 fn expected_hash(p: &Package, key: &str, get: impl Fn(&str) -> Result<String>) -> Result<String> {
-    let Some(sig_url) = &p.sig_url else {
-        return Err(E::Download {
-            detail: format!(
-                "{} has no signed {SUMS} (a release from before signed updates)",
-                p.version
-            ),
-        }
-        .into());
-    };
-    forza::release::signed_sum(key, &get(&p.sums_url)?, &get(sig_url)?, &p.zip_name)
-        .map_err(|detail| E::Download { detail }.into())
+    forza::release::signed_sum(
+        key,
+        &get(&p.sums_url)?,
+        &get(&p.sig_url)?,
+        &p.zip_name,
+        &p.tag,
+    )
+    .map_err(|detail| E::Download { detail }.into())
 }
 
 /// Download the package into the temp folder (an earlier download that still matches is reused) and return its path.
@@ -201,7 +199,13 @@ mod tests {
     #[test]
     fn newest_usable_release_wins() {
         let z = |v: &str| format!("Forza-WCCF-2017-18-{v}.zip");
-        let all = |v: &str| vec![z(v), "SHA256SUMS.txt".to_owned()];
+        let all = |v: &str| {
+            vec![
+                z(v),
+                "SHA256SUMS.txt".to_owned(),
+                "SHA256SUMS.txt.minisig".to_owned(),
+            ]
+        };
         let a = |v: &str| {
             all(v)
                 .iter()
@@ -237,28 +241,24 @@ mod tests {
                 "2026-10-19T00:00:00Z",
                 &["Forza-WCCF-2010-11-0.2.2.zip", "SHA256SUMS.txt"],
             ), // other edition
+            rel(
+                "v0.2.3",
+                false,
+                false,
+                "2026-10-19T00:00:00Z",
+                &["Forza-WCCF-2017-18-0.2.3.zip", "SHA256SUMS.txt"],
+            ), // no signature (#460: a release from before signed updates, refused at download)
+            r("v0.2.4", false, false, "2026-10-19T00:00:00Z", "0.1.0"), // another release's package (#460)
         ]);
         let p = pick(&json, PREFIX_1718).unwrap();
-        assert_eq!((p.version.as_str(), p.sig_url.as_deref()), ("0.2.0", None));
+        assert_eq!((p.tag.as_str(), p.version.as_str()), ("v0.2.0", "0.2.0"));
         assert_eq!(
             p.zip_url,
             "https://example.test/v0.2.0/Forza-WCCF-2017-18-0.2.0.zip"
         );
-        // the signature beside the list
-        let json = list(&[rel(
-            "v1",
-            false,
-            false,
-            "2026-10-01T00:00:00Z",
-            &[
-                "Forza-WCCF-2017-18-1.0.zip",
-                "SHA256SUMS.txt",
-                "SHA256SUMS.txt.minisig",
-            ],
-        )]);
         assert_eq!(
-            pick(&json, PREFIX_1718).unwrap().sig_url.as_deref(),
-            Some("https://example.test/v1/SHA256SUMS.txt.minisig")
+            p.sig_url,
+            "https://example.test/v0.2.0/SHA256SUMS.txt.minisig"
         );
         // only a release without its checksum: refused
         let json = list(&[rel(
@@ -281,7 +281,13 @@ mod tests {
     fn a_test_build_is_never_picked() {
         let r = |tag: &str, at: &str, v: &str| {
             let z = format!("Forza-WCCF-2017-18-{v}.zip");
-            rel(tag, false, true, at, &[&z, "SHA256SUMS.txt"])
+            rel(
+                tag,
+                false,
+                true,
+                at,
+                &[&z, "SHA256SUMS.txt", "SHA256SUMS.txt.minisig"],
+            )
         };
         let json = list(&[
             r("v0.3.1", "2026-10-10T00:00:00Z", "0.3.1"),
@@ -306,28 +312,38 @@ mod tests {
         let a = |name: &str, url: &str| {
             format!(r#"{{"name":"{name}","size":10,"browser_download_url":"{url}"}}"#)
         };
-        let json = |zip_scheme: &str, sum_scheme: &str| {
+        let json = |zip_scheme: &str, sum_scheme: &str, sig_scheme: &str| {
             let zip = a(z, &format!("{zip_scheme}://example.test/v0.1.0/{z}"));
             let sum = a(
                 "SHA256SUMS.txt",
                 &format!("{sum_scheme}://example.test/v0.1.0/SHA256SUMS.txt"),
             );
+            let sig = a(
+                "SHA256SUMS.txt.minisig",
+                &format!("{sig_scheme}://example.test/v0.1.0/SHA256SUMS.txt.minisig"),
+            );
             format!(
-                r#"[{{"tag_name":"v0.1.0","draft":false,"prerelease":false,"assets":[{zip},{sum}]}}]"#
+                r#"[{{"tag_name":"v0.1.0","draft":false,"prerelease":false,"assets":[{zip},{sum},{sig}]}}]"#
             )
         };
-        // the package and its checksum each refused over plain HTTP
-        for (zip, sum) in [("http", "https"), ("https", "http")] {
+        // the package, its checksum and their signature each refused over plain HTTP
+        for (zip, sum, sig) in [
+            ("http", "https", "https"),
+            ("https", "http", "https"),
+            ("https", "https", "http"),
+        ] {
             assert_eq!(
-                pick(&json(zip, sum), PREFIX_1718)
+                pick(&json(zip, sum, sig), PREFIX_1718)
                     .unwrap_err()
                     .downcast_ref::<E>(),
                 Some(&E::NoPackage),
-                "{zip} {sum}"
+                "{zip} {sum} {sig}"
             );
         }
         assert_eq!(
-            pick(&json("https", "https"), PREFIX_1718).unwrap().zip_url,
+            pick(&json("https", "https", "https"), PREFIX_1718)
+                .unwrap()
+                .zip_url,
             format!("https://example.test/v0.1.0/{z}")
         );
     }
@@ -363,11 +379,11 @@ mod tests {
         let (p, get) = signed(&SUMS.replacen(&"a".repeat(64), &theirs, 1));
         let e = expected_hash(&p, KEY, get).unwrap_err().to_string();
         assert!(e.contains("not the one the release key signed"), "{e}");
-        // a release from before signed updates
+        // another release's signed list beside this tag
         let (mut p, get) = signed(SUMS);
-        p.sig_url = None;
+        p.tag = "v0.9.0".to_owned();
         let e = expected_hash(&p, KEY, get).unwrap_err().to_string();
-        assert!(e.contains("before signed updates"), "{e}");
+        assert!(e.contains("signed for another release"), "{e}");
     }
 
     #[test]
