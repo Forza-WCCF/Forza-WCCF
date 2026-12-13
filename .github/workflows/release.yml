@@ -393,6 +393,13 @@ jobs:
     permissions:
       contents: write
     steps:
+      # the release key's public half, as the Launcher and the installer of this commit build it in
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: crates/forza/src/update-key.pub
+          sparse-checkout-cone-mode: false
+          path: src
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
@@ -401,12 +408,17 @@ jobs:
         with:
           name: virustotal
           path: vt
+      - name: Install minisign
+        run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends minisign
       - name: Draft release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
           CAND: ${{ needs.candidate.outputs.run }}
+          # the release key's secret half (minisign, no password): UPDATE and the installer take a package only by a
+          # SHA256SUMS.txt it signed (#460; docs/RELEASING.md "Signed SHA256SUMS.txt")
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
         run: |
           set -euo pipefail
           (cd dist && sha256sum --strict -c SHA256SUMS.txt)
@@ -422,12 +434,21 @@ jobs:
           mkdir up
           grep -v ' \*\?CHANGELOG\.md$' dist/SHA256SUMS.txt > up/SHA256SUMS.txt
           awk '{ name = $2; sub(/^\*/, "", name); print name }' up/SHA256SUMS.txt | while read -r n; do cp "dist/$n" up/; done
+          # the signature on exactly the list players get, test cuts included; checked against the key this commit
+          # builds in, so a release whose Launcher would refuse its own update stops here
+          [ -n "$MINISIGN_SECRET_KEY" ] || { echo "::error::the MINISIGN_SECRET_KEY secret is missing"; exit 1; }
+          key="$RUNNER_TEMP/release.key"
+          (umask 077; printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key")
+          minisign -S -s "$key" -m up/SHA256SUMS.txt -x up/SHA256SUMS.txt.minisig -t "Forza-WCCF $TAG SHA256SUMS.txt" < /dev/null
+          rm -f "$key"
+          minisign -V -p src/crates/forza/src/update-key.pub -m up/SHA256SUMS.txt -x up/SHA256SUMS.txt.minisig || {
+            echo "::error::SHA256SUMS.txt.minisig does not check with crates/forza/src/update-key.pub: the secret and the built-in key differ"; exit 1; }
           V=${TAG#v}
           # a tag with a pre-release part (v1.1.0-rc.1, a test cut v0.9.0-cat.1) drafts a pre-release; v1.0.0 a release
           # (the tag check above allows no build metadata, so a "-" is always the pre-release part)
           if [[ "$V" == *-* ]]; then pre=(--prerelease); title="Forza-WCCF $V (alpha, 2017-18)"; else pre=(); title="Forza-WCCF $V (2017-18)"; fi
           gh release create "$TAG" --repo "$REPO" --draft "${pre[@]}" --verify-tag \
-            --title "$title" --notes-file <(printf 'Draft: play the build before publishing. SHA-256 sums: SHA256SUMS.txt.\nFiles of candidate run https://github.com/%s/actions/runs/%s, not rebuilt.\n\n### VirusTotal\n\n' "$REPO" "$CAND"; cat vt/virustotal.md) up/*
+            --title "$title" --notes-file <(printf 'Draft: play the build before publishing. SHA-256 sums: SHA256SUMS.txt, signed: SHA256SUMS.txt.minisig.\nFiles of candidate run https://github.com/%s/actions/runs/%s, not rebuilt.\n\n### VirusTotal\n\n' "$REPO" "$CAND"; cat vt/virustotal.md) up/*
           # digest check: every asset GitHub holds is byte for byte the candidate's file, and nothing else is there
           gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[] | "\(.digest // "none" | sub("^sha256:"; "")) \(.name)"' | LC_ALL=C sort -k2 > got.txt
           (cd up && sha256sum -- *) | sed 's/ [ *]/ /' | LC_ALL=C sort -k2 > want.txt

@@ -210,8 +210,12 @@ The Launcher's UPDATE (both editions) reads this repository's releases from the 
 - Versions compare as semver against `version.txt` (`kit-0.3.0`). A tag with a pre-release part (`v0.4.0-rc.1`) is a
   test build: listed, announced and marked newer only to a kit on a test build of the same series (`rc`). GitHub's
   pre-release flag does not count, so the 0.x alphas were offered too.
-- The ZIP must match its `<zip>.sha256` asset (`cargo xtask package` writes it), else GitHub's `digest` of the asset;
-  with neither, or a mismatch, UPDATE changes nothing.
+- The ZIP must match its line in the release's `SHA256SUMS.txt`, and that list must carry the release key's signature
+  (`SHA256SUMS.txt.minisig`, below); without it, or on a mismatch, UPDATE changes nothing and the log says why. Releases
+  from before signed updates (0.7.x) are still listed but refused. The installer's package download checks the same.
+- `UPDATE_URL` and `WCCF_UPDATE_URL` must be `https://` (a mirror too), and curl follows no redirect to anything else.
+- An update a crash or power loss cut off during its copy (`data\update\old` left over, kit files not as `files.sha256`
+  lists them) shows as the UPDATE note "Run UPDATE again" at the next start.
 - A release whose game files need the installer again: put `<!-- needs-installer -->` in the release notes. UPDATE then
   copies nothing and opens the release page.
 - The release list brings each release's notes. The notes of the installed version and of the newest release are kept
@@ -220,3 +224,13 @@ The Launcher's UPDATE (both editions) reads this repository's releases from the 
 - A newer release shows a notice (a test build only to a kit on a test build of the same series): a line at the top of
   the main page and the tag on the UPDATE entry. It stays (`data\update-available.txt`, kept across restarts while the release is still newer) until the
   player opens UPDATE or updates. Nothing installs by itself.
+
+### Signed SHA256SUMS.txt
+
+Job publish in `release.yml` signs the `SHA256SUMS.txt` players get with minisign and uploads `SHA256SUMS.txt.minisig`
+beside it, on every tag (test cuts and `-rc` included). The secret key is the repository secret `MINISIGN_SECRET_KEY`
+(a minisign secret key file without a password); its public half is `crates/forza/src/update-key.pub`, built into the
+Launcher and the installer (`forza::release::UPDATE_KEY`). The job stops when the secret is missing or its signature
+does not check with that file, so no release ships with a key its own Launcher refuses. A new key: generate it with
+`minisign -G -W`, replace the secret and `update-key.pub` together; kits built with the old key can no longer update
+by UPDATE and need the installer.

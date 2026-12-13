@@ -14,6 +14,7 @@ use std::time::Duration;
 use std::{env, fs, thread};
 
 use forza::apply::{Failed, LEGACY, manifest, obsolete};
+use forza::release::{SUMS, SUMS_SIG};
 use launcher::Kit;
 use launcher::release::{curl, no_target, system32, update_url};
 use serde_json::Value;
@@ -32,11 +33,12 @@ pub struct Release {
     pub needs_installer: bool,
     /// The release notes (markdown, remote text: shown only through `launcher::release::notes`).
     pub notes: String,
+    zip_name: String,
     zip_url: String,
     zip_size: u64,
-    /// The `<zip>.sha256` asset, and GitHub's own `digest` of the ZIP ("sha256:<hex>").
-    sha_url: Option<String>,
-    digest: Option<String>,
+    /// The release's SHA256SUMS.txt and its signature (SHA256SUMS.txt.minisig, none before 0.8): [`expected_hash`].
+    sums_url: Option<String>,
+    sig_url: Option<String>,
 }
 
 /// The releases that have this edition's ZIP, `Forza-WCCF-<edition>-<version>.zip` (the tag without its `v`), in the order
@@ -70,20 +72,25 @@ fn releases(json: &str, edition: &str) -> Result<Vec<Release>, String> {
                 notes: r["body"].as_str().unwrap_or("").to_owned(),
                 zip_url: https(asset)?,
                 zip_size: asset["size"].as_u64().unwrap_or(0),
-                sha_url: find(&format!("{name}.sha256")).and_then(https),
-                digest: asset["digest"].as_str().map(str::to_owned),
+                sums_url: find(SUMS).and_then(https),
+                sig_url: find(SUMS_SIG).and_then(https),
+                zip_name: name,
             })
         })
         .collect())
 }
 
-/// The SHA-256 a download must have: the first token of the `.sha256` asset's text (64 hex), else the asset's `digest`
-/// ("sha256:<hex>").  Lower case; None when neither is there.
-fn expected_hash(sha_file: Option<&str>, digest: Option<&str>) -> Option<String> {
-    let hex = |s: &str| (s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())).then(|| s.to_ascii_lowercase());
-    sha_file
-        .and_then(|t| hex(t.split_whitespace().next()?))
-        .or_else(|| digest.and_then(|d| hex(d.strip_prefix("sha256:")?)))
+/// The SHA-256 the download must have: the ZIP's line in the release's SHA256SUMS.txt, trusted only once `key` (the
+/// release key) checks the signature beside it.  `get` downloads an asset's text.  A release from before signed updates
+/// (0.7.x) is listed but refused here: whoever can replace a release's assets could replace both a ZIP and its hash.
+fn expected_hash(r: &Release, key: &str, get: impl Fn(&str) -> Result<String, String>) -> Result<String, String> {
+    let (Some(sums), Some(sig)) = (&r.sums_url, &r.sig_url) else {
+        return Err(format!(
+            "{} has no signed {SUMS} (a release from before signed updates)",
+            r.tag
+        ));
+    };
+    forza::release::signed_sum(key, &get(sums)?, &get(sig)?, &r.zip_name)
 }
 
 /// The file's SHA-256 is `expected`, hashed as it is read.
@@ -243,14 +250,21 @@ pub fn apply(kit: &Kit, r: &Release) -> Result<(), String> {
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&unzipped).map_err(|e| format!("{}: {e}", work.display()))?;
 
-    // the SHA-256 published for the ZIP, before anything is downloaded
-    let listed = r.sha_url.as_ref().and_then(|u| {
-        let out = curl().args(["--url", u]).output().ok().filter(|o| o.status.success())?;
-        Some(String::from_utf8_lossy(&out.stdout).into_owned())
-    });
-    let Some(expected) = expected_hash(listed.as_deref(), r.digest.as_deref()) else {
-        let _ = fs::remove_dir_all(&work);
-        return Err(t("launcher.msg_unverified"));
+    // the SHA-256 the release key signed for the ZIP, before anything is downloaded
+    let get = |url: &str| {
+        let out = curl().args(["--url", url]).output().map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!("{url}: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let expected = match expected_hash(r, forza::release::UPDATE_KEY, get) {
+        Ok(h) => h,
+        Err(e) => {
+            log(&format!("update: {} refused: {e}", r.tag));
+            let _ = fs::remove_dir_all(&work);
+            return Err(t("launcher.msg_unverified"));
+        }
     };
 
     let label = tf("launcher.msg_downloading", &[("tag", &r.tag)]);
@@ -671,7 +685,7 @@ mod tests {
         {"tag_name": "v0.3.0", "prerelease": true, "draft": false, "published_at": "2026-10-23T15:18:17Z",
          "html_url": "https://github.com/x/releases/tag/v0.3.0", "body": "Fixes.",
          "assets": [{"name": "Forza-WCCF-Installer-0.3.0-windows-x64.zip", "browser_download_url": "https://a/inst"},
-                    {"name": "Forza-WCCF-2017-18-0.3.0.zip.sha256", "browser_download_url": "https://a/sha"},
+                    {"name": "SHA256SUMS.txt", "browser_download_url": "https://a/sums"},
                     {"name": "Forza-WCCF-2017-18-0.3.0.zip", "browser_download_url": "https://a/z3", "size": 7,
                      "digest": "sha256:ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"}]},
         {"tag_name": "v0.2.2", "assets": [{"name": "Forza-WCCF-2017-18-0.2.2.zip", "browser_download_url": "http://a/h"}]}
@@ -691,7 +705,7 @@ mod tests {
             ("https://a/z3", 7, "2026-10-23")
         );
         assert_ne!(v3.zip_url, "https://a/inst"); // never the installer's ZIP
-        assert_eq!(v3.sha_url.as_deref(), Some("https://a/sha"));
+        assert_eq!(v3.sums_url.as_deref(), Some("https://a/sums"));
         let old = releases(LIST, "2010-11").unwrap();
         assert_eq!(tags(&old), ["v0.3.1"]);
         assert!(releases(r#"{"message": "API rate limit exceeded"}"#, "2017-18").is_err());
@@ -708,20 +722,55 @@ mod tests {
         );
     }
 
+    /// A signed 0.8.0 release, and its assets served with `sums` as its SHA256SUMS.txt.
+    fn signed(sums: &str) -> (Release, impl Fn(&str) -> Result<String, String> + use<>) {
+        use forza::release::test_signed::SIG;
+        let json = r#"[{"tag_name": "v0.8.0", "assets": [
+            {"name": "Forza-WCCF-2017-18-0.8.0.zip", "browser_download_url": "https://a/z8"},
+            {"name": "SHA256SUMS.txt", "browser_download_url": "https://a/sums"},
+            {"name": "SHA256SUMS.txt.minisig", "browser_download_url": "https://a/sig"}]}]"#;
+        let sums = sums.to_owned();
+        let serve = move |u: &str| match u {
+            "https://a/sums" => Ok(sums.clone()),
+            "https://a/sig" => Ok(SIG.to_owned()),
+            _ => Err(format!("{u}: 404")),
+        };
+        (releases(json, "2017-18").unwrap().remove(0), serve)
+    }
+
     #[test]
-    fn checksum_from_the_sha256_file_else_the_digest() {
-        let hex = "ab".repeat(32);
-        let file = format!("{}  Forza-WCCF-2017-18-0.3.0.zip\r\n", hex.to_ascii_uppercase());
-        let digest = format!("sha256:{}", "cd".repeat(32));
-        assert_eq!(expected_hash(Some(&file), Some(&digest)), Some(hex));
-        assert_eq!(expected_hash(Some("nonsense"), Some(&digest)), Some("cd".repeat(32)));
-        assert_eq!(expected_hash(None, Some(&digest)), Some("cd".repeat(32)));
-        assert_eq!(expected_hash(None, Some("sha1:abc")), None);
-        assert_eq!(expected_hash(None, None), None);
-        let v3 = &releases(LIST, "2017-18").unwrap()[2];
+    fn the_hash_comes_from_the_signed_list() {
+        let (r, get) = signed(forza::release::test_signed::SUMS);
         assert_eq!(
-            expected_hash(None, v3.digest.as_deref()).unwrap(),
-            v3.digest.as_ref().unwrap()[7..].to_ascii_lowercase()
+            expected_hash(&r, forza::release::test_signed::KEY, get),
+            Ok("a".repeat(64))
+        );
+    }
+
+    /// #460: whoever can replace a release's assets swaps in their ZIP and its hash in SHA256SUMS.txt; the release key's
+    /// signature no longer fits, and nothing is downloaded.
+    #[test]
+    fn tampered_sums_with_a_valid_package_hash_are_refused() {
+        let theirs = Sha256::digest(b"another Launcher.exe in a ZIP");
+        let theirs: String = theirs.iter().map(|b| format!("{b:02x}")).collect();
+        let sums = forza::release::test_signed::SUMS.replacen(&"a".repeat(64), &theirs, 1);
+        let (r, get) = signed(&sums);
+        let e = expected_hash(&r, forza::release::test_signed::KEY, get).unwrap_err();
+        assert!(e.contains("not the one the release key signed"), "{e}");
+        // the release key of a build is not the test key: the test list is refused there too
+        let (r, get) = signed(forza::release::test_signed::SUMS);
+        assert!(expected_hash(&r, forza::release::UPDATE_KEY, get).is_err());
+    }
+
+    /// A release from before signed updates (0.7.x) is still listed, and refused with the reason for the log.
+    #[test]
+    fn an_unsigned_release_is_listed_but_refused() {
+        let v3 = releases(LIST, "2017-18").unwrap().remove(2);
+        assert_eq!(v3.tag, "v0.3.0");
+        let e = expected_hash(&v3, forza::release::test_signed::KEY, |u| Ok(u.to_owned())).unwrap_err();
+        assert_eq!(
+            e,
+            "v0.3.0 has no signed SHA256SUMS.txt (a release from before signed updates)"
         );
     }
 
@@ -803,11 +852,6 @@ mod tests {
             Some("v0.7.4")
         );
         assert!(new[0].test);
-    }
-
-    #[test]
-    fn no_checksum_anywhere_is_none() {
-        assert_eq!(expected_hash(None, None), None); // apply() refuses: unverified
     }
 
     #[test]
