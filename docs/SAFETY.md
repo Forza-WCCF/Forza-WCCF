@@ -33,9 +33,11 @@ Each guard covers the IP-helper calls listed here. It is not a general sandbox.
   attempts at the same address from the same program are refused without a line.
 - The host and address block covers the main program's own import table only: its name lookups (`gethostbyname`,
   `getaddrinfo`, `DnsQuery_A`), its WinInet `InternetOpenA`, `InternetOpenUrlA` and `InternetConnectA`, and its
-  `connect` and `sendto`. A program that imports `connect` or `sendto` but whose import could not be pointed at the
-  check does not start: `wccfnet.dll` fails to load and `wccfnet.log` has `REFUSED: <call> imported but not hooked`.
-  Not covered: calls through `GetProcAddress`, calls from the program's other DLLs, and child programs, which do not
+  `connect` and `sendto`, as imported by name or ordinal from `ws2_32.dll` through a name table (how the 2017–18
+  programs import them). A program whose `connect` or `sendto` import of that kind could not be pointed at the check
+  does not start: `wccfnet.dll` fails to load and `wccfnet.log` has `REFUSED: <call> imported but not hooked`.
+  Not covered: calls through `GetProcAddress`, imports from `wsock32.dll`, delay-loaded imports or a descriptor without
+  a name table (seen as not imported), calls from the program's other DLLs, and child programs, which do not
   import `wccfnet.dll`. The control program starts one child at every boot, `GmSync.exe` (a file downloader); the hook
   (`bin\winmm.dll`, `native/hook/src/logowin.rs`) answers that start itself as it does logowin.exe's, so the original
   never runs; its log has `GmSync.exe: not started, outside the guard`.
