@@ -9,6 +9,11 @@ targets = ["x86_64-pc-windows-msvc", "i686-pc-windows-msvc"]
 # never a pull request. Direct dependencies only (`workspace` is cargo-deny's advice for a shipping project): an
 # unmaintained crate deep in a dependency tree is not ours to replace.
 unmaintained = "workspace"
+# Unmaintained, no known vulnerability; the only direct user is crates/forza (a few date calls), replacement tracked in BACKLOG-PRIVATE.md.
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no vulnerability" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained, no vulnerability" },
+]
 
 [licenses]
 allow = [
