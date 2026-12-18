@@ -818,8 +818,9 @@ fn ask_updates() {
     shared().update_note = Some((Tone::Notice, t("launcher.msg_asking")));
     thread::spawn(|| {
         let kit = Kit::here();
-        let found = update::fetch(kit.edition().name());
         let installed = this_kit(&kit);
+        let found = update::fetch(kit.edition().name())
+            .map(|list| update::checked(list, &installed, forza::release::UPDATE_KEY, update::get));
         if let Ok(list) = &found {
             let _ = std::fs::write(check_file(&kit), unix_now().to_string());
             // the notes of this version and the newest, kept for UPDATE when GitHub does not answer

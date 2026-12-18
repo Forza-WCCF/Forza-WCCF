@@ -117,12 +117,49 @@ pub(crate) fn verify(file: &Path, expected: &str) -> Result<(), String> {
 /// The release to announce: the highest version newer than `installed` (a test build only to a test build of its
 /// series: `launcher::release::is_newer`), the same rule as UPDATE's "(newer)"; the list's order does not count.  A
 /// release UPDATE would refuse (no signed SHA256SUMS.txt, [`expected_hash`]) is not announced, so it cannot hide a signed
-/// one; a `needs-installer` release is, UPDATE sends the player to the installer.
+/// one; a `needs-installer` release is, UPDATE sends the player to the installer.  [`checked`] has checked the
+/// signature of both before the list gets here.
 pub fn newest<'a>(list: &'a [Release], installed: &str) -> Option<&'a Release> {
     list.iter()
         .filter(|r| r.needs_installer || (r.sums_url.is_some() && r.sig_url.is_some()))
         .filter(|r| launcher::release::is_newer(&r.tag, installed))
         .max_by_key(|r| launcher::release::parse(&r.tag))
+}
+
+/// The list to offer: a `needs-installer` release (UPDATE opens its page) and the release to announce ([`newest`]) only
+/// when `key` checks their signed SHA256SUMS.txt for their tag ([`expected_hash`]); one that fails is dropped, with the
+/// reason in the log, and the next newest is checked.  Whoever can put up releases without the release key cannot have
+/// a release announced, chosen first or its page opened by UPDATE.  Two small downloads (`get`) per checked release.
+pub fn checked(
+    mut list: Vec<Release>,
+    installed: &str,
+    key: &str,
+    get: impl Fn(&str) -> Result<String, String>,
+) -> Vec<Release> {
+    let signed = |r: &Release| match expected_hash(r, key, &get) {
+        Ok(_) => true,
+        Err(e) => {
+            log(&format!("update: {} not offered: {e}", r.tag));
+            false
+        }
+    };
+    list.retain(|r| !r.needs_installer || signed(r));
+    while let Some(i) = newest(&list, installed).and_then(|n| list.iter().position(|r| r.tag == n.tag)) {
+        if list[i].needs_installer || signed(&list[i]) {
+            break;
+        }
+        list.remove(i);
+    }
+    list
+}
+
+/// An asset's text (curl.exe).
+pub fn get(url: &str) -> Result<String, String> {
+    let out = curl().args(["--url", url]).output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!("{url}: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// The row UPDATE chooses first: the announced one (a tester's next cut), else the installed build, else the first
@@ -254,13 +291,6 @@ pub fn apply(kit: &Kit, r: &Release) -> Result<(), String> {
     fs::create_dir_all(&unzipped).map_err(|e| format!("{}: {e}", work.display()))?;
 
     // the SHA-256 the release key signed for the ZIP, before anything is downloaded
-    let get = |url: &str| {
-        let out = curl().args(["--url", url]).output().map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(format!("{url}: {}", String::from_utf8_lossy(&out.stderr).trim()));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    };
     let expected = match expected_hash(r, forza::release::UPDATE_KEY, get) {
         Ok(h) => h,
         Err(e) => {
@@ -887,6 +917,38 @@ mod tests {
         let list = [unsigned, tagged("v1.0.1")];
         assert_eq!(newest(&list, "kit-1.0.0").map(|r| r.tag.as_str()), Some("v1.0.1"));
         assert_eq!(preselect(&list, "kit-1.0.0"), 1);
+    }
+
+    /// #460: a release put up without the release key is not offered: `needs-installer` (UPDATE would open its page,
+    /// with whatever installer the release holds) or another release's signed list copied beside its ZIP.  A signed
+    /// `needs-installer` release stays and is announced.
+    #[test]
+    fn a_release_the_key_did_not_sign_is_not_offered() {
+        use forza::release::test_signed::{KEY, SIG, SUMS};
+        let signed = r#"{"name": "SHA256SUMS.txt", "browser_download_url": "https://a/sums"},
+            {"name": "SHA256SUMS.txt.minisig", "browser_download_url": "https://a/sig"}"#;
+        let json = format!(
+            r#"[{{"tag_name": "v0.9.0", "body": "<!-- needs-installer -->", "assets": [
+                {{"name": "Forza-WCCF-2017-18-0.9.0.zip", "browser_download_url": "https://a/z9"}}]}},
+            {{"tag_name": "v0.8.5", "assets": [
+                {{"name": "Forza-WCCF-2017-18-0.8.5.zip", "browser_download_url": "https://a/z85"}}, {signed}]}},
+            {{"tag_name": "v0.8.0", "body": "<!-- needs-installer -->", "assets": [
+                {{"name": "Forza-WCCF-2017-18-0.8.0.zip", "browser_download_url": "https://a/z8"}}, {signed}]}},
+            {{"tag_name": "v0.6.0", "body": "needs-installer", "assets": [
+                {{"name": "Forza-WCCF-2017-18-0.6.0.zip", "browser_download_url": "https://a/z6"}}]}},
+            {{"tag_name": "v0.5.0", "assets": [
+                {{"name": "Forza-WCCF-2017-18-0.5.0.zip", "browser_download_url": "https://a/z5"}}]}}]"#
+        );
+        let serve = |u: &str| match u {
+            "https://a/sums" => Ok(SUMS.to_owned()),
+            "https://a/sig" => Ok(SIG.to_owned()),
+            _ => Err(format!("{u}: 404")),
+        };
+        let list = checked(releases(&json, "2017-18").unwrap(), "kit-0.7.0", KEY, serve);
+        // v0.5.0 (unsigned, older, no marker) stays listed: UPDATE refuses it with its reason
+        assert_eq!(tags(&list), ["v0.8.0", "v0.5.0"]);
+        let newest = newest(&list, "kit-0.7.0").unwrap();
+        assert_eq!((newest.tag.as_str(), newest.needs_installer), ("v0.8.0", true));
     }
 
     #[test]
