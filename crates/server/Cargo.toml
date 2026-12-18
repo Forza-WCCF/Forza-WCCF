@@ -23,5 +23,8 @@ serde_json.workspace = true # the notice file (desk.rs)
 sha2.workspace = true # arcade room secrets are kept as their hash (desk.rs)
 time = { version = "0.3.55", features = ["local-offset", "parsing"] }
 
+[dev-dependencies]
+socket2 = "0.6" # the player load test gives each player its own loopback address (tests/it/players.rs)
+
 [lints]
 workspace = true

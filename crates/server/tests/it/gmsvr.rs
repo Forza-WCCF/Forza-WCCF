@@ -11,7 +11,7 @@ const REV: u32 = 47565;
 /// store (slow on a loaded runner: 5 s timed out on CI). A connect is not readiness; give the first reply time.
 const READ: Duration = Duration::from_secs(30);
 
-struct Server(Child);
+pub(crate) struct Server(pub(crate) Child);
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -19,10 +19,10 @@ impl Drop for Server {
     }
 }
 
-fn le(b: &mut [u8], at: usize, v: u32) {
+pub(crate) fn le(b: &mut [u8], at: usize, v: u32) {
     b[at..at + 4].copy_from_slice(&v.to_le_bytes());
 }
-fn word(b: &[u8], at: usize) -> u32 {
+pub(crate) fn word(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
 }
 
@@ -66,7 +66,7 @@ fn start_with(dir: &std::path::Path, extra: &[&str]) -> (Server, TcpStream) {
     }
 }
 
-fn ask(c: &mut TcpStream, cmd: u16, payload: &[u8]) -> (u16, Vec<u8>) {
+pub(crate) fn ask(c: &mut TcpStream, cmd: u16, payload: &[u8]) -> (u16, Vec<u8>) {
     let mut h = vec![0u8; 40];
     h[..8].copy_from_slice(&MAGIC);
     h[8..10].copy_from_slice(&cmd.to_le_bytes());
@@ -80,7 +80,7 @@ fn ask(c: &mut TcpStream, cmd: u16, payload: &[u8]) -> (u16, Vec<u8>) {
     (u16::from_le_bytes([head[8], head[9]]), body)
 }
 
-fn req(size: usize, rev_at: usize) -> Vec<u8> {
+pub(crate) fn req(size: usize, rev_at: usize) -> Vec<u8> {
     let mut b = vec![0u8; size];
     le(&mut b, 0, 1);
     le(&mut b, 4, 0x1234_5678);
