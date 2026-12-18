@@ -537,7 +537,9 @@ fn install(top: &Path, dir: &Path, work: &Path, replace: impl FnOnce() -> Result
         Failed::Damaged(bad) => tf("launcher.msg_update_files_missing", &[("files", &bad.join(", "))]),
         Failed::RolledBack(e) => tf("launcher.msg_update_rolled_back", &[("error", &e)]),
         Failed::Stuck(e) => e, // what could not go back is still in data\update\old
-    })
+    })?;
+    let _ = fs::remove_file(dir.join(CUT_OFF)); // every file is in: the cut-off note ends
+    Ok(())
 }
 
 /// At the start: the Launcher.exe.old an earlier update left, and the launchers an earlier kit had that this one replaced (a kit
@@ -579,9 +581,24 @@ pub fn tidy(kit: &Kit) -> Option<String> {
 /// data\update).  The UPDATE note that says so, and the files in the log; None while another program from the kit
 /// folder runs (its update may still be copying).
 fn cut_off(dir: &Path) -> Option<String> {
-    if !dir.join(r"data\update\old").is_dir() || forza::procs::running_from(dir).is_some() {
+    let marker = dir.join(CUT_OFF);
+    let old = dir.join(r"data\update\old").is_dir();
+    if !(old || marker.is_file()) || forza::procs::running_from(dir).is_some() {
         return None;
     }
+    if marker.is_file() {
+        log("update: a copy was cut off and no update has finished since");
+        return Some(t("launcher.msg_update_cut_off"));
+    }
+    let found = cut_found(dir);
+    if found.is_some() {
+        let _ = fs::write(&marker, b"");
+    }
+    found
+}
+
+/// [`cut_off`]'s look at the kit files, with data\update\old there.
+fn cut_found(dir: &Path) -> Option<String> {
     // the copy moves files.sha256 aside before it writes the new one: none, or an empty one, is a cut too
     let list = fs::read_to_string(dir.join("files.sha256")).unwrap_or_default();
     let listed = listed(&list);
@@ -597,6 +614,10 @@ fn cut_off(dir: &Path) -> Option<String> {
     ));
     Some(t("launcher.msg_update_cut_off"))
 }
+
+/// Written when [`cut_off`] finds a cut, removed only by a finished update ([`install`]): a retry removes data\update
+/// (and the `old` folder that shows the cut) before it can fail, and the note must outlive that.
+const CUT_OFF: &str = r"data\update-cut-off";
 
 /// files.sha256's lines: (lower-case hash, path).
 fn listed(list: &str) -> Vec<(String, &str)> {
@@ -1078,7 +1099,10 @@ mod tests {
     #[test]
     fn a_whole_kit_is_installed() {
         let (base, kit, work, top) = kits("whole");
+        fs::create_dir_all(kit.join("data")).unwrap();
+        fs::write(kit.join(CUT_OFF), b"").unwrap();
         install(&top, &kit, &work, || Ok(())).unwrap();
+        assert!(!kit.join(CUT_OFF).exists(), "a finished update ends the cut-off note");
         assert_eq!(fs::read_to_string(kit.join("a.dll")).unwrap(), "new");
         assert_eq!(fs::read_to_string(kit.join("bin").join("b.exe")).unwrap(), "new");
         assert!(
@@ -1650,6 +1674,12 @@ mod tests {
             cut_off(t.path()).as_deref(),
             Some("The last update stopped before every file was copied. Run UPDATE again.")
         );
+        // a retry removes data\update first, then fails before it copies (download, signature, tar): the note stays
+        fs::remove_dir_all(t.path().join(r"data\update")).unwrap();
+        assert!(cut_off(t.path()).is_some(), "a failed retry");
+        // only a finished update ends it (`install`)
+        fs::remove_file(t.path().join(CUT_OFF)).unwrap();
+        fs::create_dir_all(t.path().join(r"data\update\old")).unwrap();
         fs::write(&script, b"the new script").unwrap();
         assert_eq!(
             cut_off(t.path()),
