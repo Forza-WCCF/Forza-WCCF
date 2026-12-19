@@ -109,20 +109,26 @@ pub fn pick_signed(
     Err(first_err.unwrap_or_else(|| E::NoPackage.into()))
 }
 
-/// An asset's or release list's text: a few KB, so a larger response or one over 30 seconds is refused instead of
-/// buffered into memory whole.
-fn get_text(url: &str) -> Result<String> {
+/// The signed-list assets (SHA256SUMS.txt, .minisig) are a few KB.
+const ASSET_MAX_BYTES: u64 = 1 << 20;
+/// The GitHub release list is about 40 KB a release (11 releases: 414,661 bytes), so 16 MiB leaves room past 30.
+const LIST_MAX_BYTES: u64 = 16 << 20;
+
+/// A signed-list asset's text, capped at [`ASSET_MAX_BYTES`].
+fn get_asset_text(url: &str) -> Result<String> {
+    get_text(url, ASSET_MAX_BYTES)
+}
+
+/// Text fetched into memory, refused above `max_bytes` or after 30 seconds instead of buffered whole.
+fn get_text(url: &str, max_bytes: u64) -> Result<String> {
     let out = forza::curl::curl()
         .args([
             "-H",
             "Accept: application/vnd.github+json",
             "--max-filesize",
-            "1048576",
-            "--max-time",
-            "30",
-            "--url",
-            url,
         ])
+        .arg(max_bytes.to_string())
+        .args(["--max-time", "30", "--url", url])
         .output()
         .map_err(|e| E::Download {
             detail: e.to_string(),
@@ -139,10 +145,10 @@ fn get_text(url: &str) -> Result<String> {
 /// Ask GitHub which package is the newest and signed by the release key.
 pub fn latest(prefix: &str) -> Result<Package> {
     pick_signed(
-        &get_text(API)?,
+        &get_text(API, LIST_MAX_BYTES)?,
         prefix,
         forza::release::UPDATE_KEY,
-        get_text,
+        get_asset_text,
     )
 }
 
@@ -176,7 +182,7 @@ fn expected_hash(p: &Package, key: &str, get: impl Fn(&str) -> Result<String>) -
 
 /// Download the package into the temp folder (an earlier download that still matches is reused) and return its path.
 pub fn download(p: &Package, cancel: &AtomicBool, progress: &dyn Fn(u64, u64)) -> Result<PathBuf> {
-    let want = expected_hash(p, forza::release::UPDATE_KEY, get_text)?;
+    let want = expected_hash(p, forza::release::UPDATE_KEY, get_asset_text)?;
     let dir = std::env::temp_dir().join("Forza-WCCF-Installer");
     std::fs::create_dir_all(&dir).map_err(|e| E::Download {
         detail: e.to_string(),
@@ -511,8 +517,28 @@ mod tests {
         let f = std::env::temp_dir().join(format!("fetch-big-{}.txt", std::process::id()));
         std::fs::write(&f, vec![b'a'; (1 << 20) + 1]).unwrap();
         let url = format!("file:///{}", f.display().to_string().replace('\\', "/"));
-        let e = get_text(&url).unwrap_err();
+        let e = get_asset_text(&url).unwrap_err();
         std::fs::remove_file(&f).unwrap();
+        assert!(
+            matches!(e.downcast_ref::<E>(), Some(E::Download { .. })),
+            "{e}"
+        );
+        let low = e.to_string().to_ascii_lowercase();
+        assert!(low.contains("63") || low.contains("maximum"), "{e}");
+    }
+
+    /// Regression in #3: a release-list-sized response over 1 MiB is accepted by the list path (16 MiB cap) while
+    /// the signed-list asset path still refuses it (1 MiB cap).
+    #[test]
+    fn a_release_list_over_one_mib_is_accepted_and_an_asset_is_refused() {
+        let f = std::env::temp_dir().join(format!("fetch-list-{}.json", std::process::id()));
+        std::fs::write(&f, vec![b'a'; 2 << 20]).unwrap();
+        let url = format!("file:///{}", f.display().to_string().replace('\\', "/"));
+        let list = get_text(&url, LIST_MAX_BYTES);
+        let asset = get_asset_text(&url);
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!(list.unwrap().len(), 2 << 20);
+        let e = asset.unwrap_err();
         assert!(
             matches!(e.downcast_ref::<E>(), Some(E::Download { .. })),
             "{e}"
