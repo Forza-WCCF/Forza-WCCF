@@ -650,27 +650,30 @@ fn unpack_kit(
     let skip: &[&str] = if keep_data { &["data"] } else { &[] };
     let log = |l: &str| emit(Event::Log(l.to_owned()));
     let write_failed = |p: &Path, e: std::io::Error| write_err(p)(e);
-    forza::apply::apply(&top, dest, &work, skip, write_failed, || Ok(()), &log).map_err(|f| {
-        match f {
-            Failed::Running(p) => running(&p),
-            Failed::Damaged(bad) => E::KitFiles {
-                files: bad.join(", "),
-            },
-            Failed::RolledBack(e) => {
-                log("The files the package replaced were put back.");
-                e
+    forza::apply::apply(&top, dest, &work, skip, write_failed, || Ok(()), &log).map_err(
+        |f| -> E {
+            match f {
+                Failed::Running(p) => running(&p),
+                Failed::Damaged(bad) => E::KitFiles {
+                    files: bad.join(", "),
+                },
+                Failed::RolledBack(e) => {
+                    log("The files the package replaced were put back.");
+                    e
+                }
+                Failed::Stuck(e) => {
+                    log(&forza_ui::text(
+                        lang,
+                        "installer.log_stuck",
+                        &[("path", &shown(&work.join("old")))],
+                    ));
+                    e
+                }
             }
-            Failed::Stuck(e) => {
-                log(&forza_ui::text(
-                    lang,
-                    "installer.log_stuck",
-                    &[("path", &shown(&work.join("old")))],
-                ));
-                e
-            }
-        }
-        .into()
-    })
+        },
+    )?;
+    let _ = fs::remove_file(dest.join("data").join("update-cut-off")); // the kit is whole: a cut-off note ends
+    Ok(())
 }
 
 /// One of the kit's steps (setup, the game's text) in this process, its lines into the log; a failure is its FAIL

@@ -619,8 +619,9 @@ fn cut_found(dir: &Path) -> Option<String> {
     Some(t("launcher.msg_update_cut_off"))
 }
 
-/// Written when [`cut_off`] finds a cut, removed only by a finished update ([`install`]): a retry removes data\update
-/// (and the `old` folder that shows the cut) before it can fail, and the note must outlive that.
+/// Written when [`cut_off`] finds a cut, removed when a whole kit is in place ([`install`], [`finish_swap`], the
+/// installer's unpack): a retry removes data\update (and the `old` folder that shows the cut) before it can fail, and
+/// the note must outlive that.
 const CUT_OFF: &str = r"data\update-cut-off";
 
 /// Whether `listed` is a whole files.sha256: `cargo xtask package` always lists version.txt, so a list without it was
@@ -726,6 +727,7 @@ fn finish_swap(me: &Path) -> Option<io::Result<()>> {
     .map_err(|(_, e)| e);
     if done.is_ok() {
         let _ = fs::remove_dir_all(&work);
+        let _ = fs::remove_file(dir.join(CUT_OFF)); // the kit is whole: the cut-off note ends
     }
     Some(done)
 }
@@ -1565,6 +1567,33 @@ mod tests {
         .unwrap();
         tidy_beside(&me);
         assert_eq!(fs::read(&me).unwrap(), b"the running launcher");
+    }
+
+    /// REVIEW #2: a swap finished at the start ends the cut-off note: the kit is whole again.
+    #[test]
+    fn a_finished_swap_clears_the_cut_off_note() {
+        let t = crate::scratch();
+        let me = t.path().join("Launcher.exe");
+        let version = b"kit-0.8.0";
+        fs::write(t.path().join("version.txt"), version).unwrap();
+        stage(t.path(), b"the running launcher", b"the new launcher");
+        fs::write(
+            t.path().join("files.sha256"),
+            format!(
+                "{}  Launcher.exe\r\n{}  version.txt\r\n",
+                sum(b"the new launcher"),
+                sum(version)
+            ),
+        )
+        .unwrap();
+        fs::create_dir_all(t.path().join(r"data\update\old")).unwrap();
+        fs::write(t.path().join(CUT_OFF), b"").unwrap();
+        tidy_beside(&me);
+        assert_eq!(fs::read(&me).unwrap(), b"the new launcher");
+        assert!(
+            !t.path().join(CUT_OFF).exists(),
+            "the kit is whole: the cut-off note ends"
+        );
     }
 
     /// A running Launcher.exe (here a copy of this test program mapped as an exe image, as Windows holds a running

@@ -565,6 +565,24 @@ fn unpack_kit_keeps_data_and_the_other_edition() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// REVIEW #2: a kit unpacked whole over the install ends the Launcher's cut-off note.
+#[test]
+fn unpack_kit_clears_the_cut_off_note() {
+    let root = std::env::temp_dir().join(format!("unpack-cut-off-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let dest = root.join("2017-2018");
+    fs::create_dir_all(dest.join("data")).unwrap();
+    fs::write(dest.join("data/update-cut-off"), b"").unwrap();
+    let kit = kit_zip(&root, "k.zip", &["Launcher.exe", "bin/x.dll"]);
+    unpack_kit(&kit, &dest, forza_ui::Lang::En, &|_| {}).unwrap();
+    assert_eq!(
+        fs::read(dest.join("Launcher.exe")).unwrap(),
+        b"Launcher.exe"
+    );
+    assert!(!dest.join("data/update-cut-off").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// A package whose files.txt lists a data\ file applies over an install with data: the file is unpacked for the
 /// check, the player's copy kept.
 #[test]
