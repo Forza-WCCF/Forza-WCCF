@@ -32,16 +32,16 @@ fn https(a: &Value) -> Option<String> {
     u.starts_with("https://").then(|| u.to_owned())
 }
 
-/// The newest non-draft release by version that has `<prefix><tag without v>.zip` (the tag's own package, as the
-/// Launcher's UPDATE takes it), SHA256SUMS.txt and its signature: a release from before signed updates (0.7.x) is
+/// The non-draft releases by version that have `<prefix><tag without v>.zip` (the tag's own package, as the Launcher's
+/// UPDATE takes it), SHA256SUMS.txt and its signature, newest first: a release from before signed updates (0.7.x) is
 /// skipped, the installer could only refuse it.  A test build (a tag with a pre-release part,
 /// `forza::release::is_test`) is skipped, as the Launcher's UPDATE skips it; GitHub's own prerelease flag does not
 /// count.  A tag that is no version is skipped too.
-pub fn pick(json: &str, prefix: &str) -> Result<Package> {
+fn packages(json: &str, prefix: &str) -> Result<Vec<Package>> {
     let list: Vec<Value> = serde_json::from_str(json).map_err(|e| E::Download {
         detail: format!("not a list of releases ({e})"),
     })?;
-    let mut best: Option<(forza::release::Version, Package)> = None;
+    let mut found: Vec<(forza::release::Version, Package)> = Vec::new();
     for r in list.iter().filter(|r| r["draft"].as_bool() != Some(true)) {
         let tag = r["tag_name"].as_str().unwrap_or("");
         let Some(v) = forza::release::parse(tag).filter(|_| !forza::release::is_test(tag)) else {
@@ -62,23 +62,51 @@ pub fn pick(json: &str, prefix: &str) -> Result<Package> {
         let Some(zip_url) = https(zip) else {
             continue;
         };
-        if best.as_ref().is_none_or(|(b, _)| v > *b) {
-            let zip_size = zip["size"].as_u64().unwrap_or(0);
-            best = Some((
-                v,
-                Package {
-                    tag: tag.to_owned(),
-                    version,
-                    zip_name,
-                    zip_url,
-                    zip_size,
-                    sums_url,
-                    sig_url,
-                },
-            ));
+        let zip_size = zip["size"].as_u64().unwrap_or(0);
+        found.push((
+            v,
+            Package {
+                tag: tag.to_owned(),
+                version,
+                zip_name,
+                zip_url,
+                zip_size,
+                sums_url,
+                sig_url,
+            },
+        ));
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    Ok(found.into_iter().map(|(_, p)| p).collect())
+}
+
+/// The newest release by asset names ([`packages`]), for the selection tests; `latest` checks the signature first.
+#[cfg(test)]
+fn pick(json: &str, prefix: &str) -> Result<Package> {
+    packages(json, prefix)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| E::NoPackage.into())
+}
+
+/// The newest [`packages`] release whose signed SHA256SUMS.txt checks with `key`.  A higher release whose signature
+/// fails is skipped, so it cannot hide a signed release below it; `get` downloads an asset's text.
+pub fn pick_signed(
+    json: &str,
+    prefix: &str,
+    key: &str,
+    get: impl Fn(&str) -> Result<String>,
+) -> Result<Package> {
+    let mut first_err = None;
+    for p in packages(json, prefix)? {
+        match expected_hash(&p, key, &get) {
+            Ok(_) => return Ok(p),
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
         }
     }
-    best.map(|b| b.1).ok_or_else(|| E::NoPackage.into())
+    Err(first_err.unwrap_or_else(|| E::NoPackage.into()))
 }
 
 /// An asset's or release list's text: a few KB, so a larger response or one over 30 seconds is refused instead of
@@ -108,9 +136,14 @@ fn get_text(url: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Ask GitHub which package is the newest.
+/// Ask GitHub which package is the newest and signed by the release key.
 pub fn latest(prefix: &str) -> Result<Package> {
-    pick(&get_text(API)?, prefix)
+    pick_signed(
+        &get_text(API)?,
+        prefix,
+        forza::release::UPDATE_KEY,
+        get_text,
+    )
 }
 
 pub use forza::apply::sha256_of;
@@ -406,6 +439,70 @@ mod tests {
         let bad = verify(&f, &"0".repeat(64)).unwrap_err();
         assert_eq!(bad.downcast_ref::<E>(), Some(&E::HashMismatch));
         assert!(!f.exists());
+    }
+
+    /// REVIEW #5: a bogus higher release (assets present, signature fails) is skipped so the signed release below it
+    /// is chosen, not hidden.
+    #[test]
+    fn a_bogus_higher_release_does_not_hide_the_signed_one() {
+        use forza::release::test_signed::{KEY, SIG, SUMS};
+        let json = list(&[
+            rel(
+                "v0.9.0",
+                false,
+                false,
+                "2026-12-10T00:00:00Z",
+                &[
+                    "Forza-WCCF-2017-18-0.9.0.zip",
+                    "SHA256SUMS.txt",
+                    "SHA256SUMS.txt.minisig",
+                ],
+            ),
+            rel(
+                "v0.8.0",
+                false,
+                false,
+                "2026-12-01T00:00:00Z",
+                &[
+                    "Forza-WCCF-2017-18-0.8.0.zip",
+                    "SHA256SUMS.txt",
+                    "SHA256SUMS.txt.minisig",
+                ],
+            ),
+        ]);
+        let get = |u: &str| {
+            if u.contains("/v0.8.0/") {
+                Ok(if u.ends_with(".minisig") {
+                    SIG.to_owned()
+                } else {
+                    SUMS.to_owned()
+                })
+            } else {
+                Err(anyhow::anyhow!("{u}: 404"))
+            }
+        };
+        assert_eq!(
+            pick(&json, PREFIX_1718).unwrap().tag,
+            "v0.9.0",
+            "by names alone"
+        );
+        let p = pick_signed(&json, PREFIX_1718, KEY, get).unwrap();
+        assert_eq!((p.tag.as_str(), p.version.as_str()), ("v0.8.0", "0.8.0"));
+        assert_eq!(expected_hash(&p, KEY, get).unwrap(), "a".repeat(64));
+        // no signed release at all: the highest candidate's refusal is reported
+        let only9 = list(&[rel(
+            "v0.9.0",
+            false,
+            false,
+            "2026-12-10T00:00:00Z",
+            &[
+                "Forza-WCCF-2017-18-0.9.0.zip",
+                "SHA256SUMS.txt",
+                "SHA256SUMS.txt.minisig",
+            ],
+        )]);
+        let e = pick_signed(&only9, PREFIX_1718, KEY, get).unwrap_err();
+        assert!(e.to_string().contains("v0.9.0"), "{e}");
     }
 
     /// REVIEW #3: a text asset larger than the cap is refused instead of buffered whole.
