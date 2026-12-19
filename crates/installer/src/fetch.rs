@@ -81,9 +81,20 @@ pub fn pick(json: &str, prefix: &str) -> Result<Package> {
     best.map(|b| b.1).ok_or_else(|| E::NoPackage.into())
 }
 
+/// An asset's or release list's text: a few KB, so a larger response or one over 30 seconds is refused instead of
+/// buffered into memory whole.
 fn get_text(url: &str) -> Result<String> {
     let out = forza::curl::curl()
-        .args(["-H", "Accept: application/vnd.github+json", "--url", url])
+        .args([
+            "-H",
+            "Accept: application/vnd.github+json",
+            "--max-filesize",
+            "1048576",
+            "--max-time",
+            "30",
+            "--url",
+            url,
+        ])
         .output()
         .map_err(|e| E::Download {
             detail: e.to_string(),
@@ -395,5 +406,21 @@ mod tests {
         let bad = verify(&f, &"0".repeat(64)).unwrap_err();
         assert_eq!(bad.downcast_ref::<E>(), Some(&E::HashMismatch));
         assert!(!f.exists());
+    }
+
+    /// REVIEW #3: a text asset larger than the cap is refused instead of buffered whole.
+    #[test]
+    fn an_oversized_text_asset_is_refused() {
+        let f = std::env::temp_dir().join(format!("fetch-big-{}.txt", std::process::id()));
+        std::fs::write(&f, vec![b'a'; (1 << 20) + 1]).unwrap();
+        let url = format!("file:///{}", f.display().to_string().replace('\\', "/"));
+        let e = get_text(&url).unwrap_err();
+        std::fs::remove_file(&f).unwrap();
+        assert!(
+            matches!(e.downcast_ref::<E>(), Some(E::Download { .. })),
+            "{e}"
+        );
+        let low = e.to_string().to_ascii_lowercase();
+        assert!(low.contains("63") || low.contains("maximum"), "{e}");
     }
 }

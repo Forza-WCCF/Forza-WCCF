@@ -153,9 +153,11 @@ pub fn checked(
     list
 }
 
-/// An asset's text (curl.exe).
+/// An asset's text (curl.exe).  SHA256SUMS.txt and its signature are a few KB: a larger asset (attacker-controlled)
+/// or a transfer over 30 seconds is refused instead of buffered into memory whole.
 pub fn get(url: &str) -> Result<String, String> {
-    let out = curl().args(["--url", url]).output().map_err(|e| e.to_string())?;
+    let args = ["--max-filesize", "1048576", "--max-time", "30", "--url", url];
+    let out = curl().args(args).output().map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(format!("{url}: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
@@ -1028,6 +1030,18 @@ mod tests {
     fn invalid_target_finds_no_update() {
         assert!(launcher::release::invalid("https://updates.invalid/wccf/"));
         assert!(!launcher::release::invalid(launcher::release::UPDATE_URL));
+    }
+
+    /// REVIEW #3: a SHA256SUMS.txt or .minisig larger than the text cap is refused, not buffered whole.
+    #[test]
+    fn an_oversized_asset_text_is_refused() {
+        let t = crate::scratch();
+        let big = t.path().join("SHA256SUMS.txt");
+        fs::write(&big, vec![b'a'; (1 << 20) + 1]).unwrap();
+        let url = format!("file:///{}", big.display().to_string().replace('\\', "/"));
+        let e = get(&url).unwrap_err();
+        let low = e.to_ascii_lowercase();
+        assert!(low.contains("63") || low.contains("maximum"), "{e}");
     }
 
     /// A kit folder `kit` with a.dll "old" and files.txt, and an unzipped kit `top` with a.dll, bin\\b.exe "new" and its lists.
