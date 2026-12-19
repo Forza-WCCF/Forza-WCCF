@@ -606,6 +606,10 @@ fn cut_found(dir: &Path) -> Option<String> {
         log("update: a copy was cut off: files.sha256 is missing or empty");
         return Some(t("launcher.msg_update_cut_off"));
     }
+    if !whole(&listed) {
+        log("update: a copy was cut off: files.sha256 has no version.txt line");
+        return Some(t("launcher.msg_update_cut_off"));
+    }
     let off = off_list(dir, &listed);
     let first = off.first()?;
     log(&format!(
@@ -618,6 +622,12 @@ fn cut_found(dir: &Path) -> Option<String> {
 /// Written when [`cut_off`] finds a cut, removed only by a finished update ([`install`]): a retry removes data\update
 /// (and the `old` folder that shows the cut) before it can fail, and the note must outlive that.
 const CUT_OFF: &str = r"data\update-cut-off";
+
+/// Whether `listed` is a whole files.sha256: `cargo xtask package` always lists version.txt, so a list without it was
+/// cut off while it was being written (a truncated list's first line can be Launcher.exe, which `off_list` skips).
+fn whole(listed: &[(String, &str)]) -> bool {
+    listed.iter().any(|(_, f)| f.eq_ignore_ascii_case("version.txt"))
+}
 
 /// files.sha256's lines: (lower-case hash, path).
 fn listed(list: &str) -> Vec<(String, &str)> {
@@ -685,6 +695,9 @@ fn finish_swap(me: &Path) -> Option<io::Result<()>> {
     }
     let list = fs::read_to_string(dir.join("files.sha256")).ok()?;
     let listed = listed(&list);
+    if !whole(&listed) {
+        return None; // cut off while files.sha256 was written: `cut_off` reports it
+    }
     let launcher = |f: &str| f.eq_ignore_ascii_case("Launcher.exe");
     let want = &listed.iter().find(|(_, f)| launcher(f))?.0;
     let work = dir.join("data").join("update");
@@ -1518,11 +1531,17 @@ mod tests {
         let me = t.path().join("Launcher.exe");
         let staged = t.path().join(r"data\update\kit\Forza-WCCF-2017-18\Launcher.exe");
         let list = t.path().join("files.sha256");
+        let version = b"kit-0.8.0";
         fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        fs::write(t.path().join("version.txt"), version).unwrap();
         fs::write(&me, b"the running launcher").unwrap();
         fs::write(&staged, b"half a new launcher").unwrap();
         let sum = |b: &[u8]| Sha256::digest(b).iter().map(|b| format!("{b:02x}")).collect::<String>();
-        let listed = format!("\u{feff}{}  Launcher.exe\r\n", sum(b"the new launcher"));
+        let listed = format!(
+            "\u{feff}{}  Launcher.exe\r\n{}  version.txt\r\n",
+            sum(b"the new launcher"),
+            sum(version)
+        );
         fs::write(&list, &listed).unwrap();
         tidy_beside(&me);
         assert_eq!(
@@ -1535,7 +1554,15 @@ mod tests {
         assert_eq!(fs::read(&me).unwrap(), b"the new launcher");
         // a kit folder whose list still names the running Launcher (killed before files.sha256 was copied) keeps it
         fs::write(&me, b"the running launcher").unwrap();
-        fs::write(&list, format!("{}  launcher.exe\r\n", sum(b"the running launcher"))).unwrap();
+        fs::write(
+            &list,
+            format!(
+                "{}  launcher.exe\r\n{}  version.txt\r\n",
+                sum(b"the running launcher"),
+                sum(version)
+            ),
+        )
+        .unwrap();
         tidy_beside(&me);
         assert_eq!(fs::read(&me).unwrap(), b"the running launcher");
     }
@@ -1585,7 +1612,13 @@ mod tests {
             let old = fs::read(&me).unwrap();
             fs::write(&new, b"the new launcher").unwrap();
             // the kit's files are in: its files.sha256 lists the new Launcher.exe
-            let listed = format!("{}  Launcher.exe\r\n", forza::apply::sha256_of(&new).unwrap());
+            let version = b"kit-0.8.0";
+            fs::write(t.path().join("version.txt"), version).unwrap();
+            let listed = format!(
+                "{}  Launcher.exe\r\n{}  version.txt\r\n",
+                forza::apply::sha256_of(&new).unwrap(),
+                sum(version)
+            );
             fs::write(t.path().join("files.sha256"), listed).unwrap();
             let running = as_running(&me);
             let mut steps = 0;
@@ -1623,10 +1656,12 @@ mod tests {
         let script = t.path().join(r"scripts\run.cmd");
         let staged = stage(t.path(), b"the running launcher", b"the new launcher");
         fs::write(&script, b"the old script").unwrap();
+        fs::write(t.path().join("version.txt"), b"kit-0.8.0").unwrap();
         let listed = format!(
-            "{}  Launcher.exe\r\n{}  scripts\\run.cmd\r\n",
+            "{}  Launcher.exe\r\n{}  scripts\\run.cmd\r\n{}  version.txt\r\n",
             sum(b"the new launcher"),
-            sum(b"the new script")
+            sum(b"the new script"),
+            sum(b"kit-0.8.0")
         );
         fs::write(t.path().join("files.sha256"), listed).unwrap();
         let lines = tidy_beside(&me).join("; ");
@@ -1658,10 +1693,12 @@ mod tests {
         let script = t.path().join(r"scripts\run.cmd");
         stage(t.path(), b"the running launcher", b"the new launcher");
         fs::write(&script, b"the old script").unwrap();
+        fs::write(t.path().join("version.txt"), b"kit-0.8.0").unwrap();
         let listed = format!(
-            "{}  scripts\\run.cmd\r\n{}  data\\keys.txt\r\n",
+            "{}  scripts\\run.cmd\r\n{}  data\\keys.txt\r\n{}  version.txt\r\n",
             sum(b"the new script"),
-            sum(b"mine")
+            sum(b"mine"),
+            sum(b"kit-0.8.0")
         );
         fs::write(t.path().join("files.sha256"), listed).unwrap();
         assert_eq!(
@@ -1693,15 +1730,44 @@ mod tests {
         assert!(cut_off(t.path()).is_some(), "no files.sha256");
     }
 
+    /// REVIEW #1: a files.sha256 cut off after its first line (Launcher.exe) is not a whole list: the start does not
+    /// swap the staged Launcher onto a half-copied kit and keeps the cut-off note.
+    #[test]
+    fn a_files_sha256_cut_off_after_launcher_exe_is_not_a_whole_kit() {
+        let _globals = crate::text::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::text::set(forza_ui::Lang::En);
+        let t = crate::scratch();
+        let me = t.path().join("Launcher.exe");
+        stage(t.path(), b"the running launcher", b"the new launcher");
+        fs::create_dir_all(t.path().join(r"data\update\old")).unwrap();
+        let truncated = format!("{}  Launcher.exe\r\n", sum(b"the new launcher"));
+        fs::write(t.path().join("files.sha256"), truncated).unwrap();
+        tidy_beside(&me);
+        assert_eq!(fs::read(&me).unwrap(), b"the running launcher");
+        assert!(t.path().join(r"data\update").exists());
+        assert_eq!(
+            cut_off(t.path()).as_deref(),
+            Some("The last update stopped before every file was copied. Run UPDATE again.")
+        );
+        assert!(t.path().join(CUT_OFF).exists());
+    }
+
     /// While another program from the kit folder runs (its update may still be copying), the start finishes no swap.
     #[test]
     fn no_swap_is_finished_while_a_program_from_the_kit_folder_runs() {
         let t = crate::scratch();
         let me = t.path().join("Launcher.exe");
         stage(t.path(), b"the running launcher", b"the new launcher");
+        fs::write(t.path().join("version.txt"), b"kit-0.8.0").unwrap();
         fs::write(
             t.path().join("files.sha256"),
-            format!("{}  Launcher.exe\r\n", sum(b"the new launcher")),
+            format!(
+                "{}  Launcher.exe\r\n{}  version.txt\r\n",
+                sum(b"the new launcher"),
+                sum(b"kit-0.8.0")
+            ),
         )
         .unwrap();
         let other = t.path().join("other.exe");
