@@ -2214,6 +2214,7 @@ dependencies = [
  "regex",
  "serde_json",
  "sha2",
+ "socket2",
  "time",
 ]
 
