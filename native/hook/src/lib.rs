@@ -6,7 +6,8 @@
 //!  - serves the serial ports MXHOOK_COM names from the card reader's and the I/O board's named pipes ([`serial`]);
 //!  - blocks the DHCP release and renew on the host's network card, which dropped the player's LAN, and presents this
 //!    PC to the game with one address in the cabinet's network ([`net`]);
-//!  - both editions' game programs: answer the server's start of logowin.exe themselves ([`logowin`]);
+//!  - both editions' game programs: answer the server's start of logowin.exe (and the 2017-18 control's of GmSync.exe)
+//!    themselves ([`logowin`]);
 //!  - control (2010-11 on Windows, 2017-18 on Windows and Wine): gives it the players' messages only whole ([`whole`]);
 //!  - 2017-18 control, WCCF_UCLIVE=on (the CPU championship off): the Universal Championship live on the projector
 //!    only with a player's club in it ([`uclive`]);
@@ -174,10 +175,10 @@ fn install() -> bool {
     // Linux server, under Xvfb, the original spins a core until control closes it)
     #[cfg(any(feature = "e1718", feature = "e1718-server"))]
     if logowin::install() {
-        log!("logowin: answered in-process (CreateProcessA hooked)");
+        log!("logowin, GmSync: answered in-process (CreateProcessA hooked)");
     } else {
         log!(
-            "logowin: NOT HOOKED - CreateProcessA is not imported or could not be patched; a start of logowin.exe runs the original"
+            "logowin, GmSync: NOT HOOKED - CreateProcessA is not imported or could not be patched; a start of logowin.exe or GmSync.exe runs the original"
         );
     }
 
