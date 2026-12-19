@@ -1,9 +1,15 @@
 //! wccfnet.dll: the guarded copies of the 2017-18 game programs import it instead of IPHLPAPI.DLL. An ordinary import,
-//! unlike a hook loaded into a running program, also protects the programs' children. The four calls that would change
-//! the host's network (the DHCP release and renew, two route writes) are stubs that touch nothing; the six read-only
-//! ones are forwarded to Windows' iphlpapi (build.rs). No adapter is ever changed. The program's name lookups and
-//! WinInet calls fail for the publisher's network hosts, and its `connect` and `sendto` for the publisher's addresses
-//! ([`forza_native::hosts`]).
+//! unlike a hook loaded into a running program, holds however the program is started (by the Launcher or by another
+//! game program). The four calls that would change the host's network (the DHCP release and renew, two route writes)
+//! are stubs that touch nothing; the six read-only ones are forwarded to Windows' iphlpapi (build.rs). No adapter is
+//! ever changed.
+//!
+//! The publisher-host block ([`forza_native::hosts`]) covers the main program's own import table only: its
+//! `gethostbyname`, `getaddrinfo`, `DnsQuery_A` and WinInet `InternetOpenA`/`InternetOpenUrlA`/`InternetConnectA` fail
+//! for the publisher's network hosts, and its `connect` and `sendto` for the publisher's addresses. A program that
+//! imports `connect` or `sendto` but whose slot cannot be patched is refused (DllMain fails, `REFUSED:` in
+//! wccfnet.log). Not covered: calls through `GetProcAddress`, calls from the program's other DLLs, and child programs,
+//! which do not import this DLL (the 2017-18 control's GmSync.exe start is answered by the hook, bin\winmm.dll).
 //!
 //! DllMain also loads the panel when the Launcher sets FORZA_PANEL ([`panel`]), with it keeps the 2017-18 client's
 //! window hidden through the boot screens ([`boot`]), and, only with WCCF_TRACE_NET=1, logs the program's send and recv
@@ -90,7 +96,13 @@ extern "system" fn DllMain(
             let _ = LOG.set(dll.with_file_name("wccfnet.log"));
         }
         log(&forza_native::hosts::install(log));
-        log(&forza_native::hosts::install_addresses(log));
+        match forza_native::hosts::install_addresses(log) {
+            Ok(line) => log(&line),
+            Err(line) => {
+                log(&line);
+                return 0; // fail closed: the loader then refuses to start the program
+            }
+        }
         if std::env::var_os("FORZA_PANEL").is_some_and(|d| !d.is_empty()) {
             boot::start();
         }

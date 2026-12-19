@@ -9,17 +9,29 @@
 //! CreateProcessA (match_Release, FPR_Emu) passes. 2017-18 (2026-10-29): its control_Release starts logowin.exe the
 //! same way ("%s error=%s", "%s warning=%s ..." with "logowin.exe"), so bin\winmm.dll answers it too and the kit no
 //! longer ships a stand-in logowin.exe.
+//!
+//! GmSync.exe (2026-12-13, #464): the 2017-18 control_Release starts the original GmSync.exe at every boot
+//! (sub_48BB80 -> sub_41BEF0 -> sub_495EC0: CreateProcessA(NULL, "GmSync.exe"), with no setting checked first), a file
+//! downloader with its own resolver and no wccfnet.dll, so it would run outside the guard. It is answered the same way,
+//! without the message file: control only asks whether it still runs (GetExitCodeProcess, sub_496080) and talks to it
+//! through the "GmSyncCom" shared memory, which then stays unanswered. A failed start is no way out: control reports
+//! it as error 2060 ("GmSync createCoProcess failed!"). GMSYNC_DOWNLOAD_DISABLE in its settings does not help either:
+//! control reads it into its options (sub_49EE90) but nothing tests it before that start. Control asks GmSync for a
+//! download (sub_456D80 sets GmSyncCom byte 0) only when the server's sync version (GAME_CTRL +14,543, a string) is
+//! set and differs from Y:/GmSync/download.list; the game-server stand-in leaves it empty, so control logs "GmSync:
+//! Already Latest Version" and its 5 s minimum in state 0 (sub_455AD0) is the same as with the original running. The
+//! 2010-11 programs never name GmSync.exe (no such string in them), so this changes nothing there.
 
-/// Does this CreateProcessA start logowin.exe? The program's name after its last backslash (of the application name,
-/// else of the command line).
-pub fn is_logowin(app: Option<&[u8]>, cmd: Option<&[u8]>) -> bool {
-    let Some(p) = app.or(cmd) else {
-        return false;
-    };
+/// The program a CreateProcessA starts, by its name after the last backslash (of the application name, else of the
+/// command line), when it is one the hook answers itself: logowin.exe or GmSync.exe.
+pub fn answered(app: Option<&[u8]>, cmd: Option<&[u8]>) -> Option<&'static str> {
+    let p = app.or(cmd)?;
     let base = p.rsplit(|&b| b == b'\\').next().unwrap_or(p);
-    base.get(..11)
-        .is_some_and(|b| b.eq_ignore_ascii_case(b"logowin.exe"))
-        && matches!(base.get(11), None | Some(b' ' | b'"'))
+    ["logowin.exe", "GmSync.exe"].into_iter().find(|name| {
+        base.get(..name.len())
+            .is_some_and(|b| b.eq_ignore_ascii_case(name.as_bytes()))
+            && matches!(base.get(name.len()), None | Some(b' ' | b'"'))
+    })
 }
 
 #[cfg(all(
@@ -82,12 +94,17 @@ mod hook {
         si: *const c_void,
         pi: *mut PROCESS_INFORMATION,
     ) -> i32 {
-        if !super::is_logowin(bytes(app), bytes(cmd)) {
+        let Some(name) = super::answered(bytes(app), bytes(cmd)) else {
             // SAFETY: the game's own call, passed on
             return unsafe { REAL.get()(app, cmd, pa, ta, inherit, flags, env, dir, si, pi) };
-        }
+        };
         let what =
             String::from_utf8_lossy(bytes(cmd).or(bytes(app)).unwrap_or_default()).into_owned();
+        if name != "logowin.exe" {
+            log!("{name}: not started, outside the guard ({what})");
+            // SAFETY: the game's PROCESS_INFORMATION, passed on
+            return unsafe { pretend_started(pi) };
+        }
         let t = forza_native::local_time();
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .append(true)
@@ -107,6 +124,16 @@ mod hook {
             );
         }
         log!("logowin: not started ({what})");
+        // SAFETY: the game's PROCESS_INFORMATION, passed on
+        unsafe { pretend_started(pi) }
+    }
+
+    /// Gives the game handles to our own process with query rights only as the started program's: it "still runs"
+    /// while the game does, and a TerminateProcess on it fails harmlessly. 1, or 0 and ERROR_FILE_NOT_FOUND.
+    ///
+    /// # Safety
+    /// `pi` is null or the game's PROCESS_INFORMATION.
+    unsafe fn pretend_started(pi: *mut PROCESS_INFORMATION) -> i32 {
         // SAFETY: handles to our own process with query rights only, given to the game as the started program's
         unsafe {
             let me = GetCurrentProcess();
@@ -120,7 +147,9 @@ mod hook {
                     CloseHandle(h);
                 }
                 SetLastError(ERROR_FILE_NOT_FOUND);
-                return 0; // the server's own "could not start it" path: nothing shows either way
+                // the server's own "could not start it" path: nothing shows for logowin.exe, error 2060 for GmSync.exe;
+                // either way the original never runs
+                return 0;
             }
             pi.write(PROCESS_INFORMATION {
                 hProcess: h,
@@ -131,14 +160,54 @@ mod hook {
         }
         1
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// #464: the hook answers control's start of GmSync.exe without calling the real CreateProcessA (REAL is unset
+        /// here: a call through it panics in an extern "system" fn, which aborts the test).
+        #[test]
+        fn gmsync_never_reaches_windows() {
+            let mut cmd = *b"GmSync.exe\0";
+            // SAFETY: a zeroed PROCESS_INFORMATION is valid; the hook fills it
+            let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+            use std::ptr::null;
+            // SAFETY: control's call shape (sub_495EC0): no application name, a writable NUL-terminated command line
+            let ok = unsafe {
+                hook_create_process_a(
+                    null(),
+                    cmd.as_mut_ptr(),
+                    null(),
+                    null(),
+                    0,
+                    0,
+                    null(),
+                    null(),
+                    null(),
+                    &mut pi,
+                )
+            };
+            assert_eq!(ok, 1);
+            assert!(!pi.hProcess.is_null() && !pi.hThread.is_null());
+            assert_eq!(pi.dwProcessId, 0);
+            // SAFETY: the handles the hook just made
+            unsafe {
+                CloseHandle(pi.hProcess);
+                CloseHandle(pi.hThread);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::is_logowin;
+    use super::answered;
 
     #[test]
     fn logowin_and_nothing_else() {
+        let is_logowin =
+            |app: Option<&[u8]>, cmd: Option<&[u8]>| answered(app, cmd) == Some("logowin.exe");
         assert!(is_logowin(
             Some(b"logowin.exe"),
             Some(b"logowin.exe error=SYS_NET_error_0014")
@@ -150,9 +219,22 @@ mod tests {
             Some(b"logowin.exe warning=1 allnet=0 mainid=0 keychipid=0")
         ));
         assert!(is_logowin(Some(br"C:\game\logowin.exe"), None));
-        assert!(!is_logowin(Some(b"match_Release.exe"), None));
-        assert!(!is_logowin(None, Some(br"FPR_Emu.exe 0 32")));
-        assert!(!is_logowin(Some(b"logowin.exe.bak"), None));
-        assert!(!is_logowin(None, None));
+        assert_eq!(answered(Some(b"match_Release.exe"), None), None);
+        assert_eq!(answered(None, Some(br"FPR_Emu.exe 0 32")), None);
+        assert_eq!(answered(Some(b"logowin.exe.bak"), None), None);
+        assert_eq!(answered(None, None), None);
+    }
+
+    /// #464: the 2017-18 control's start of GmSync.exe (sub_495EC0: no application name, command line "GmSync.exe")
+    /// never reaches Windows.
+    #[test]
+    fn gmsync_is_answered_too() {
+        assert_eq!(answered(None, Some(b"GmSync.exe")), Some("GmSync.exe"));
+        assert_eq!(
+            answered(Some(br"D:\game\gmsync.exe"), Some(b"GmSync.exe -x")),
+            Some("GmSync.exe")
+        );
+        assert_eq!(answered(None, Some(b"GmSync.exe.manifest")), None);
+        assert_eq!(answered(None, Some(b"GmSyncX.exe")), None);
     }
 }
