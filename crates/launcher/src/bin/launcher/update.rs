@@ -14,6 +14,7 @@ use std::time::Duration;
 use std::{env, fs, thread};
 
 use forza::apply::{Failed, LEGACY, manifest, obsolete};
+use forza::release::{SUMS, SUMS_SIG};
 use launcher::Kit;
 use launcher::release::{curl, no_target, system32, update_url};
 use serde_json::Value;
@@ -32,11 +33,12 @@ pub struct Release {
     pub needs_installer: bool,
     /// The release notes (markdown, remote text: shown only through `launcher::release::notes`).
     pub notes: String,
+    zip_name: String,
     zip_url: String,
     zip_size: u64,
-    /// The `<zip>.sha256` asset, and GitHub's own `digest` of the ZIP ("sha256:<hex>").
-    sha_url: Option<String>,
-    digest: Option<String>,
+    /// The release's SHA256SUMS.txt and its signature (SHA256SUMS.txt.minisig, none before 0.8): [`expected_hash`].
+    sums_url: Option<String>,
+    sig_url: Option<String>,
 }
 
 /// The releases that have this edition's ZIP, `Forza-WCCF-<edition>-<version>.zip` (the tag without its `v`), in the order
@@ -70,20 +72,25 @@ fn releases(json: &str, edition: &str) -> Result<Vec<Release>, String> {
                 notes: r["body"].as_str().unwrap_or("").to_owned(),
                 zip_url: https(asset)?,
                 zip_size: asset["size"].as_u64().unwrap_or(0),
-                sha_url: find(&format!("{name}.sha256")).and_then(https),
-                digest: asset["digest"].as_str().map(str::to_owned),
+                sums_url: find(SUMS).and_then(https),
+                sig_url: find(SUMS_SIG).and_then(https),
+                zip_name: name,
             })
         })
         .collect())
 }
 
-/// The SHA-256 a download must have: the first token of the `.sha256` asset's text (64 hex), else the asset's `digest`
-/// ("sha256:<hex>").  Lower case; None when neither is there.
-fn expected_hash(sha_file: Option<&str>, digest: Option<&str>) -> Option<String> {
-    let hex = |s: &str| (s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())).then(|| s.to_ascii_lowercase());
-    sha_file
-        .and_then(|t| hex(t.split_whitespace().next()?))
-        .or_else(|| digest.and_then(|d| hex(d.strip_prefix("sha256:")?)))
+/// The SHA-256 the download must have: the ZIP's line in the release's SHA256SUMS.txt, trusted only once `key` (the
+/// release key) checks the signature beside it.  `get` downloads an asset's text.  A release from before signed updates
+/// (0.7.x) is listed but refused here: whoever can replace a release's assets could replace both a ZIP and its hash.
+fn expected_hash(r: &Release, key: &str, get: impl Fn(&str) -> Result<String, String>) -> Result<String, String> {
+    let (Some(sums), Some(sig)) = (&r.sums_url, &r.sig_url) else {
+        return Err(format!(
+            "{} has no signed {SUMS} (a release from before signed updates)",
+            r.tag
+        ));
+    };
+    forza::release::signed_sum(key, &get(sums)?, &get(sig)?, &r.zip_name, &r.tag)
 }
 
 /// The file's SHA-256 is `expected`, hashed as it is read.
@@ -108,11 +115,53 @@ pub(crate) fn verify(file: &Path, expected: &str) -> Result<(), String> {
 }
 
 /// The release to announce: the highest version newer than `installed` (a test build only to a test build of its
-/// series: `launcher::release::is_newer`), the same rule as UPDATE's "(newer)"; the list's order does not count.
+/// series: `launcher::release::is_newer`), the same rule as UPDATE's "(newer)"; the list's order does not count.  A
+/// release UPDATE would refuse (no signed SHA256SUMS.txt, [`expected_hash`]) is not announced, so it cannot hide a signed
+/// one; a `needs-installer` release is, UPDATE sends the player to the installer.  [`checked`] has checked the
+/// signature of both before the list gets here.
 pub fn newest<'a>(list: &'a [Release], installed: &str) -> Option<&'a Release> {
     list.iter()
+        .filter(|r| r.needs_installer || (r.sums_url.is_some() && r.sig_url.is_some()))
         .filter(|r| launcher::release::is_newer(&r.tag, installed))
         .max_by_key(|r| launcher::release::parse(&r.tag))
+}
+
+/// The list to offer: a `needs-installer` release (UPDATE opens its page) and the release to announce ([`newest`]) only
+/// when `key` checks their signed SHA256SUMS.txt for their tag ([`expected_hash`]); one that fails is dropped, with the
+/// reason in the log, and the next newest is checked.  Whoever can put up releases without the release key cannot have
+/// a release announced, chosen first or its page opened by UPDATE.  Two small downloads (`get`) per checked release.
+pub fn checked(
+    mut list: Vec<Release>,
+    installed: &str,
+    key: &str,
+    get: impl Fn(&str) -> Result<String, String>,
+) -> Vec<Release> {
+    let signed = |r: &Release| match expected_hash(r, key, &get) {
+        Ok(_) => true,
+        Err(e) => {
+            log(&format!("update: {} not offered: {e}", r.tag));
+            false
+        }
+    };
+    list.retain(|r| !r.needs_installer || signed(r));
+    while let Some(i) = newest(&list, installed).and_then(|n| list.iter().position(|r| r.tag == n.tag)) {
+        if list[i].needs_installer || signed(&list[i]) {
+            break;
+        }
+        list.remove(i);
+    }
+    list
+}
+
+/// An asset's text (curl.exe).  SHA256SUMS.txt and its signature are a few KB: a larger asset (attacker-controlled)
+/// or a transfer over 30 seconds is refused instead of buffered into memory whole.
+pub fn get(url: &str) -> Result<String, String> {
+    let args = ["--max-filesize", "1048576", "--max-time", "30", "--url", url];
+    let out = curl().args(args).output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!("{url}: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// The row UPDATE chooses first: the announced one (a tester's next cut), else the installed build, else the first
@@ -143,7 +192,7 @@ pub fn fetch(edition: &str) -> Result<Vec<Release>, String> {
     if no_target() {
         return Ok(Vec::new());
     }
-    let api = format!("{}releases?per_page=30", update_url());
+    let api = format!("{}releases?per_page=30", update_url()?);
     let out = curl()
         .args(["-H", "Accept: application/vnd.github+json", "--url", &api])
         .output()
@@ -243,14 +292,14 @@ pub fn apply(kit: &Kit, r: &Release) -> Result<(), String> {
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&unzipped).map_err(|e| format!("{}: {e}", work.display()))?;
 
-    // the SHA-256 published for the ZIP, before anything is downloaded
-    let listed = r.sha_url.as_ref().and_then(|u| {
-        let out = curl().args(["--url", u]).output().ok().filter(|o| o.status.success())?;
-        Some(String::from_utf8_lossy(&out.stdout).into_owned())
-    });
-    let Some(expected) = expected_hash(listed.as_deref(), r.digest.as_deref()) else {
-        let _ = fs::remove_dir_all(&work);
-        return Err(t("launcher.msg_unverified"));
+    // the SHA-256 the release key signed for the ZIP, before anything is downloaded
+    let expected = match expected_hash(r, forza::release::UPDATE_KEY, get) {
+        Ok(h) => h,
+        Err(e) => {
+            log(&format!("update: {} refused: {e}", r.tag));
+            let _ = fs::remove_dir_all(&work);
+            return Err(t("launcher.msg_unverified"));
+        }
     };
 
     let label = tf("launcher.msg_downloading", &[("tag", &r.tag)]);
@@ -490,12 +539,14 @@ fn install(top: &Path, dir: &Path, work: &Path, replace: impl FnOnce() -> Result
         Failed::Damaged(bad) => tf("launcher.msg_update_files_missing", &[("files", &bad.join(", "))]),
         Failed::RolledBack(e) => tf("launcher.msg_update_rolled_back", &[("error", &e)]),
         Failed::Stuck(e) => e, // what could not go back is still in data\update\old
-    })
+    })?;
+    let _ = fs::remove_file(dir.join(CUT_OFF)); // every file is in: the cut-off note ends
+    Ok(())
 }
 
 /// At the start: the Launcher.exe.old an earlier update left, and the launchers an earlier kit had that this one replaced (a kit
-/// unzipped by hand over an older one).
-pub fn tidy(kit: &Kit) {
+/// unzipped by hand over an older one).  Returns the UPDATE note for a copy a crash or power loss cut off ([`cut_off`]).
+pub fn tidy(kit: &Kit) -> Option<String> {
     if let Ok(me) = env::current_exe() {
         for l in tidy_beside(&me) {
             log(&format!("update: {l}"));
@@ -524,6 +575,84 @@ pub fn tidy(kit: &Kit) {
             let _ = fs::remove_file(kit.dir().join(f));
         }
     }
+    cut_off(kit.dir())
+}
+
+/// A copy over the kit folder `dir` that a crash or power loss cut off (#460): data\update\old still holds files the
+/// copy moved aside, and kit files are not the ones files.sha256 lists (a rollback or a finished update removes
+/// data\update).  The UPDATE note that says so, and the files in the log; None while another program from the kit
+/// folder runs (its update may still be copying).
+fn cut_off(dir: &Path) -> Option<String> {
+    let marker = dir.join(CUT_OFF);
+    let old = dir.join(r"data\update\old").is_dir();
+    if !(old || marker.is_file()) || forza::procs::running_from(dir).is_some() {
+        return None;
+    }
+    if marker.is_file() {
+        log("update: a copy was cut off and no update has finished since");
+        return Some(t("launcher.msg_update_cut_off"));
+    }
+    let found = cut_found(dir);
+    if found.is_some() {
+        let _ = fs::write(&marker, b"");
+    }
+    found
+}
+
+/// [`cut_off`]'s look at the kit files, with data\update\old there.
+fn cut_found(dir: &Path) -> Option<String> {
+    // the copy moves files.sha256 aside before it writes the new one: none, or an empty one, is a cut too
+    let list = fs::read_to_string(dir.join("files.sha256")).unwrap_or_default();
+    let listed = listed(&list);
+    if listed.is_empty() {
+        log("update: a copy was cut off: files.sha256 is missing or empty");
+        return Some(t("launcher.msg_update_cut_off"));
+    }
+    if !whole(&listed) {
+        log("update: a copy was cut off: files.sha256 has no version.txt line");
+        return Some(t("launcher.msg_update_cut_off"));
+    }
+    let off = off_list(dir, &listed);
+    let first = off.first()?;
+    log(&format!(
+        "update: a copy was cut off: {} kit files are not the listed ones ({first}, ...)",
+        off.len()
+    ));
+    Some(t("launcher.msg_update_cut_off"))
+}
+
+/// Written when [`cut_off`] finds a cut, removed when a whole kit is in place ([`install`], [`finish_swap`], the
+/// installer's unpack): a retry removes data\update (and the `old` folder that shows the cut) before it can fail, and
+/// the note must outlive that.
+const CUT_OFF: &str = r"data\update-cut-off";
+
+/// Whether `listed` is a whole files.sha256: `cargo xtask package` always lists version.txt, so a list without it was
+/// cut off while it was being written (a truncated list's first line can be Launcher.exe, which `off_list` skips).
+fn whole(listed: &[(String, &str)]) -> bool {
+    listed.iter().any(|(_, f)| f.eq_ignore_ascii_case("version.txt"))
+}
+
+/// files.sha256's lines: (lower-case hash, path).
+fn listed(list: &str) -> Vec<(String, &str)> {
+    list.trim_start_matches('\u{feff}')
+        .lines()
+        .filter_map(|l| l.trim().split_once("  ").map(|(h, f)| (h.to_ascii_lowercase(), f)))
+        .collect()
+}
+
+/// The files `listed` names in `dir` that are not as listed; Launcher.exe (the swap's) and data\ (the player's, an
+/// update leaves it) aside.
+fn off_list<'a>(dir: &Path, listed: &[(String, &'a str)]) -> Vec<&'a str> {
+    let data = |f: &str| f.split('\\').next().is_some_and(|c| c.eq_ignore_ascii_case("data"));
+    listed
+        .iter()
+        .filter(|(h, f)| {
+            !f.eq_ignore_ascii_case("Launcher.exe")
+                && !data(f)
+                && forza::apply::sha256_of(&dir.join(f)).ok().as_ref() != Some(h)
+        })
+        .map(|(_, f)| *f)
+        .collect()
 }
 
 /// The swap's leftovers, the `Launcher.exe.old` beside `me`, the running Launcher.exe, and the
@@ -568,11 +697,10 @@ fn finish_swap(me: &Path) -> Option<io::Result<()>> {
         return None; // a renamed copy is not the kit's Launcher
     }
     let list = fs::read_to_string(dir.join("files.sha256")).ok()?;
-    let listed: Vec<(String, &str)> = list
-        .trim_start_matches('\u{feff}')
-        .lines()
-        .filter_map(|l| l.trim().split_once("  ").map(|(h, f)| (h.to_ascii_lowercase(), f)))
-        .collect();
+    let listed = listed(&list);
+    if !whole(&listed) {
+        return None; // cut off while files.sha256 was written: `cut_off` reports it
+    }
     let launcher = |f: &str| f.eq_ignore_ascii_case("Launcher.exe");
     let want = &listed.iter().find(|(_, f)| launcher(f))?.0;
     let work = dir.join("data").join("update");
@@ -586,13 +714,8 @@ fn finish_swap(me: &Path) -> Option<io::Result<()>> {
         return None;
     }
     // a kill during the copy leaves the new files.sha256 over a half-copied kit: the new Launcher goes only onto the
-    // whole new kit (data\ is the player's, an update leaves it)
-    let data = |f: &str| f.split('\\').next().is_some_and(|c| c.eq_ignore_ascii_case("data"));
-    let off: Vec<&str> = listed
-        .iter()
-        .filter(|(h, f)| !launcher(f) && !data(f) && sha(&dir.join(f)).as_ref() != Some(h))
-        .map(|(_, f)| *f)
-        .collect();
+    // whole new kit
+    let off = off_list(dir, &listed);
     if let Some(first) = off.first() {
         let e = format!(
             "{} kit files are not the listed ones ({first}, ...): the old Launcher.exe stays",
@@ -606,6 +729,7 @@ fn finish_swap(me: &Path) -> Option<io::Result<()>> {
     .map_err(|(_, e)| e);
     if done.is_ok() {
         let _ = fs::remove_dir_all(&work);
+        let _ = fs::remove_file(dir.join(CUT_OFF)); // the kit is whole: the cut-off note ends
     }
     Some(done)
 }
@@ -671,7 +795,7 @@ mod tests {
         {"tag_name": "v0.3.0", "prerelease": true, "draft": false, "published_at": "2026-10-23T15:18:17Z",
          "html_url": "https://github.com/x/releases/tag/v0.3.0", "body": "Fixes.",
          "assets": [{"name": "Forza-WCCF-Installer-0.3.0-windows-x64.zip", "browser_download_url": "https://a/inst"},
-                    {"name": "Forza-WCCF-2017-18-0.3.0.zip.sha256", "browser_download_url": "https://a/sha"},
+                    {"name": "SHA256SUMS.txt", "browser_download_url": "https://a/sums"},
                     {"name": "Forza-WCCF-2017-18-0.3.0.zip", "browser_download_url": "https://a/z3", "size": 7,
                      "digest": "sha256:ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"}]},
         {"tag_name": "v0.2.2", "assets": [{"name": "Forza-WCCF-2017-18-0.2.2.zip", "browser_download_url": "http://a/h"}]}
@@ -691,7 +815,7 @@ mod tests {
             ("https://a/z3", 7, "2026-10-23")
         );
         assert_ne!(v3.zip_url, "https://a/inst"); // never the installer's ZIP
-        assert_eq!(v3.sha_url.as_deref(), Some("https://a/sha"));
+        assert_eq!(v3.sums_url.as_deref(), Some("https://a/sums"));
         let old = releases(LIST, "2010-11").unwrap();
         assert_eq!(tags(&old), ["v0.3.1"]);
         assert!(releases(r#"{"message": "API rate limit exceeded"}"#, "2017-18").is_err());
@@ -708,20 +832,72 @@ mod tests {
         );
     }
 
+    /// A signed 0.8.0 release, and its assets served with `sums` as its SHA256SUMS.txt.
+    fn signed(sums: &str) -> (Release, impl Fn(&str) -> Result<String, String> + use<>) {
+        use forza::release::test_signed::SIG;
+        let json = r#"[{"tag_name": "v0.8.0", "assets": [
+            {"name": "Forza-WCCF-2017-18-0.8.0.zip", "browser_download_url": "https://a/z8"},
+            {"name": "SHA256SUMS.txt", "browser_download_url": "https://a/sums"},
+            {"name": "SHA256SUMS.txt.minisig", "browser_download_url": "https://a/sig"}]}]"#;
+        let sums = sums.to_owned();
+        let serve = move |u: &str| match u {
+            "https://a/sums" => Ok(sums.clone()),
+            "https://a/sig" => Ok(SIG.to_owned()),
+            _ => Err(format!("{u}: 404")),
+        };
+        (releases(json, "2017-18").unwrap().remove(0), serve)
+    }
+
     #[test]
-    fn checksum_from_the_sha256_file_else_the_digest() {
-        let hex = "ab".repeat(32);
-        let file = format!("{}  Forza-WCCF-2017-18-0.3.0.zip\r\n", hex.to_ascii_uppercase());
-        let digest = format!("sha256:{}", "cd".repeat(32));
-        assert_eq!(expected_hash(Some(&file), Some(&digest)), Some(hex));
-        assert_eq!(expected_hash(Some("nonsense"), Some(&digest)), Some("cd".repeat(32)));
-        assert_eq!(expected_hash(None, Some(&digest)), Some("cd".repeat(32)));
-        assert_eq!(expected_hash(None, Some("sha1:abc")), None);
-        assert_eq!(expected_hash(None, None), None);
-        let v3 = &releases(LIST, "2017-18").unwrap()[2];
+    fn the_hash_comes_from_the_signed_list() {
+        let (r, get) = signed(forza::release::test_signed::SUMS);
         assert_eq!(
-            expected_hash(None, v3.digest.as_deref()).unwrap(),
-            v3.digest.as_ref().unwrap()[7..].to_ascii_lowercase()
+            expected_hash(&r, forza::release::test_signed::KEY, get),
+            Ok("a".repeat(64))
+        );
+    }
+
+    /// #460: whoever can replace a release's assets swaps in their ZIP and its hash in SHA256SUMS.txt; the release key's
+    /// signature no longer fits, and nothing is downloaded.
+    #[test]
+    fn tampered_sums_with_a_valid_package_hash_are_refused() {
+        let theirs = Sha256::digest(b"another Launcher.exe in a ZIP");
+        let theirs: String = theirs.iter().map(|b| format!("{b:02x}")).collect();
+        let sums = forza::release::test_signed::SUMS.replacen(&"a".repeat(64), &theirs, 1);
+        let (r, get) = signed(&sums);
+        let e = expected_hash(&r, forza::release::test_signed::KEY, get).unwrap_err();
+        assert!(e.contains("not the one the release key signed"), "{e}");
+        // the release key of a build is not the test key: the test list is refused there too
+        let (r, get) = signed(forza::release::test_signed::SUMS);
+        assert!(expected_hash(&r, forza::release::UPDATE_KEY, get).is_err());
+    }
+
+    /// #460: an older release's signed list and ZIP put up under a higher tag: the signed comment names the old tag.
+    #[test]
+    fn another_releases_signed_list_is_refused() {
+        let (mut r, _) = signed(forza::release::test_signed::SUMS);
+        let serve = |u: &str| match u {
+            "https://a/sums" => Ok(forza::release::test_signed::SUMS.to_owned()),
+            _ => Ok(forza::release::test_signed::SIG_V079.to_owned()),
+        };
+        let e = expected_hash(&r, forza::release::test_signed::KEY, serve).unwrap_err();
+        assert!(e.contains("signed for another release"), "{e}");
+        r.tag = "v0.7.9".to_owned();
+        assert_eq!(
+            expected_hash(&r, forza::release::test_signed::KEY, serve),
+            Ok("a".repeat(64))
+        );
+    }
+
+    /// A release from before signed updates (0.7.x) is still listed, and refused with the reason for the log.
+    #[test]
+    fn an_unsigned_release_is_listed_but_refused() {
+        let v3 = releases(LIST, "2017-18").unwrap().remove(2);
+        assert_eq!(v3.tag, "v0.3.0");
+        let e = expected_hash(&v3, forza::release::test_signed::KEY, |u| Ok(u.to_owned())).unwrap_err();
+        assert_eq!(
+            e,
+            "v0.3.0 has no signed SHA256SUMS.txt (a release from before signed updates)"
         );
     }
 
@@ -762,10 +938,55 @@ mod tests {
 
     fn tagged(tag: &str) -> Release {
         let json = format!(
-            r#"[{{"tag_name": "{tag}", "assets": [{{"name": "Forza-WCCF-2017-18-{}.zip", "browser_download_url": "https://a/z"}}]}}]"#,
+            r#"[{{"tag_name": "{tag}", "assets": [{{"name": "Forza-WCCF-2017-18-{}.zip", "browser_download_url": "https://a/z"}},
+                {{"name": "SHA256SUMS.txt", "browser_download_url": "https://a/s"}},
+                {{"name": "SHA256SUMS.txt.minisig", "browser_download_url": "https://a/m"}}]}}]"#,
             &tag[1..]
         );
         releases(&json, "2017-18").unwrap().remove(0)
+    }
+
+    /// #460: a newer release without a signed SHA256SUMS.txt (broken, or put there without the release key) is neither
+    /// announced nor chosen first; the signed one below it is.
+    #[test]
+    fn an_unsigned_newer_release_does_not_hide_the_signed_one() {
+        let mut unsigned = tagged("v1.0.2");
+        unsigned.sig_url = None;
+        let list = [unsigned, tagged("v1.0.1")];
+        assert_eq!(newest(&list, "kit-1.0.0").map(|r| r.tag.as_str()), Some("v1.0.1"));
+        assert_eq!(preselect(&list, "kit-1.0.0"), 1);
+    }
+
+    /// #460: a release put up without the release key is not offered: `needs-installer` (UPDATE would open its page,
+    /// with whatever installer the release holds) or another release's signed list copied beside its ZIP.  A signed
+    /// `needs-installer` release stays and is announced.
+    #[test]
+    fn a_release_the_key_did_not_sign_is_not_offered() {
+        use forza::release::test_signed::{KEY, SIG, SUMS};
+        let signed = r#"{"name": "SHA256SUMS.txt", "browser_download_url": "https://a/sums"},
+            {"name": "SHA256SUMS.txt.minisig", "browser_download_url": "https://a/sig"}"#;
+        let json = format!(
+            r#"[{{"tag_name": "v0.9.0", "body": "<!-- needs-installer -->", "assets": [
+                {{"name": "Forza-WCCF-2017-18-0.9.0.zip", "browser_download_url": "https://a/z9"}}]}},
+            {{"tag_name": "v0.8.5", "assets": [
+                {{"name": "Forza-WCCF-2017-18-0.8.5.zip", "browser_download_url": "https://a/z85"}}, {signed}]}},
+            {{"tag_name": "v0.8.0", "body": "<!-- needs-installer -->", "assets": [
+                {{"name": "Forza-WCCF-2017-18-0.8.0.zip", "browser_download_url": "https://a/z8"}}, {signed}]}},
+            {{"tag_name": "v0.6.0", "body": "needs-installer", "assets": [
+                {{"name": "Forza-WCCF-2017-18-0.6.0.zip", "browser_download_url": "https://a/z6"}}]}},
+            {{"tag_name": "v0.5.0", "assets": [
+                {{"name": "Forza-WCCF-2017-18-0.5.0.zip", "browser_download_url": "https://a/z5"}}]}}]"#
+        );
+        let serve = |u: &str| match u {
+            "https://a/sums" => Ok(SUMS.to_owned()),
+            "https://a/sig" => Ok(SIG.to_owned()),
+            _ => Err(format!("{u}: 404")),
+        };
+        let list = checked(releases(&json, "2017-18").unwrap(), "kit-0.7.0", KEY, serve);
+        // v0.5.0 (unsigned, older, no marker) stays listed: UPDATE refuses it with its reason
+        assert_eq!(tags(&list), ["v0.8.0", "v0.5.0"]);
+        let newest = newest(&list, "kit-0.7.0").unwrap();
+        assert_eq!((newest.tag.as_str(), newest.needs_installer), ("v0.8.0", true));
     }
 
     #[test]
@@ -806,14 +1027,21 @@ mod tests {
     }
 
     #[test]
-    fn no_checksum_anywhere_is_none() {
-        assert_eq!(expected_hash(None, None), None); // apply() refuses: unverified
-    }
-
-    #[test]
     fn invalid_target_finds_no_update() {
         assert!(launcher::release::invalid("https://updates.invalid/wccf/"));
         assert!(!launcher::release::invalid(launcher::release::UPDATE_URL));
+    }
+
+    /// REVIEW #3: a SHA256SUMS.txt or .minisig larger than the text cap is refused, not buffered whole.
+    #[test]
+    fn an_oversized_asset_text_is_refused() {
+        let t = crate::scratch();
+        let big = t.path().join("SHA256SUMS.txt");
+        fs::write(&big, vec![b'a'; (1 << 20) + 1]).unwrap();
+        let url = format!("file:///{}", big.display().to_string().replace('\\', "/"));
+        let e = get(&url).unwrap_err();
+        let low = e.to_ascii_lowercase();
+        assert!(low.contains("63") || low.contains("maximum"), "{e}");
     }
 
     /// A kit folder `kit` with a.dll "old" and files.txt, and an unzipped kit `top` with a.dll, bin\\b.exe "new" and its lists.
@@ -900,7 +1128,10 @@ mod tests {
     #[test]
     fn a_whole_kit_is_installed() {
         let (base, kit, work, top) = kits("whole");
+        fs::create_dir_all(kit.join("data")).unwrap();
+        fs::write(kit.join(CUT_OFF), b"").unwrap();
         install(&top, &kit, &work, || Ok(())).unwrap();
+        assert!(!kit.join(CUT_OFF).exists(), "a finished update ends the cut-off note");
         assert_eq!(fs::read_to_string(kit.join("a.dll")).unwrap(), "new");
         assert_eq!(fs::read_to_string(kit.join("bin").join("b.exe")).unwrap(), "new");
         assert!(
@@ -1316,11 +1547,17 @@ mod tests {
         let me = t.path().join("Launcher.exe");
         let staged = t.path().join(r"data\update\kit\Forza-WCCF-2017-18\Launcher.exe");
         let list = t.path().join("files.sha256");
+        let version = b"kit-0.8.0";
         fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        fs::write(t.path().join("version.txt"), version).unwrap();
         fs::write(&me, b"the running launcher").unwrap();
         fs::write(&staged, b"half a new launcher").unwrap();
         let sum = |b: &[u8]| Sha256::digest(b).iter().map(|b| format!("{b:02x}")).collect::<String>();
-        let listed = format!("\u{feff}{}  Launcher.exe\r\n", sum(b"the new launcher"));
+        let listed = format!(
+            "\u{feff}{}  Launcher.exe\r\n{}  version.txt\r\n",
+            sum(b"the new launcher"),
+            sum(version)
+        );
         fs::write(&list, &listed).unwrap();
         tidy_beside(&me);
         assert_eq!(
@@ -1333,9 +1570,44 @@ mod tests {
         assert_eq!(fs::read(&me).unwrap(), b"the new launcher");
         // a kit folder whose list still names the running Launcher (killed before files.sha256 was copied) keeps it
         fs::write(&me, b"the running launcher").unwrap();
-        fs::write(&list, format!("{}  launcher.exe\r\n", sum(b"the running launcher"))).unwrap();
+        fs::write(
+            &list,
+            format!(
+                "{}  launcher.exe\r\n{}  version.txt\r\n",
+                sum(b"the running launcher"),
+                sum(version)
+            ),
+        )
+        .unwrap();
         tidy_beside(&me);
         assert_eq!(fs::read(&me).unwrap(), b"the running launcher");
+    }
+
+    /// REVIEW #2: a swap finished at the start ends the cut-off note: the kit is whole again.
+    #[test]
+    fn a_finished_swap_clears_the_cut_off_note() {
+        let t = crate::scratch();
+        let me = t.path().join("Launcher.exe");
+        let version = b"kit-0.8.0";
+        fs::write(t.path().join("version.txt"), version).unwrap();
+        stage(t.path(), b"the running launcher", b"the new launcher");
+        fs::write(
+            t.path().join("files.sha256"),
+            format!(
+                "{}  Launcher.exe\r\n{}  version.txt\r\n",
+                sum(b"the new launcher"),
+                sum(version)
+            ),
+        )
+        .unwrap();
+        fs::create_dir_all(t.path().join(r"data\update\old")).unwrap();
+        fs::write(t.path().join(CUT_OFF), b"").unwrap();
+        tidy_beside(&me);
+        assert_eq!(fs::read(&me).unwrap(), b"the new launcher");
+        assert!(
+            !t.path().join(CUT_OFF).exists(),
+            "the kit is whole: the cut-off note ends"
+        );
     }
 
     /// A running Launcher.exe (here a copy of this test program mapped as an exe image, as Windows holds a running
@@ -1383,7 +1655,13 @@ mod tests {
             let old = fs::read(&me).unwrap();
             fs::write(&new, b"the new launcher").unwrap();
             // the kit's files are in: its files.sha256 lists the new Launcher.exe
-            let listed = format!("{}  Launcher.exe\r\n", forza::apply::sha256_of(&new).unwrap());
+            let version = b"kit-0.8.0";
+            fs::write(t.path().join("version.txt"), version).unwrap();
+            let listed = format!(
+                "{}  Launcher.exe\r\n{}  version.txt\r\n",
+                forza::apply::sha256_of(&new).unwrap(),
+                sum(version)
+            );
             fs::write(t.path().join("files.sha256"), listed).unwrap();
             let running = as_running(&me);
             let mut steps = 0;
@@ -1421,10 +1699,12 @@ mod tests {
         let script = t.path().join(r"scripts\run.cmd");
         let staged = stage(t.path(), b"the running launcher", b"the new launcher");
         fs::write(&script, b"the old script").unwrap();
+        fs::write(t.path().join("version.txt"), b"kit-0.8.0").unwrap();
         let listed = format!(
-            "{}  Launcher.exe\r\n{}  scripts\\run.cmd\r\n",
+            "{}  Launcher.exe\r\n{}  scripts\\run.cmd\r\n{}  version.txt\r\n",
             sum(b"the new launcher"),
-            sum(b"the new script")
+            sum(b"the new script"),
+            sum(b"kit-0.8.0")
         );
         fs::write(t.path().join("files.sha256"), listed).unwrap();
         let lines = tidy_beside(&me).join("; ");
@@ -1444,15 +1724,93 @@ mod tests {
         );
     }
 
+    /// #460: a copy a crash or power loss cut off (data\update\old still there, kit files not the listed ones) is the
+    /// UPDATE note that asks for UPDATE again; a whole kit, or one with no copy left over, is not.
+    #[test]
+    fn a_copy_cut_off_by_a_crash_is_the_update_note() {
+        let _globals = crate::text::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::text::set(forza_ui::Lang::En);
+        let t = crate::scratch();
+        let script = t.path().join(r"scripts\run.cmd");
+        stage(t.path(), b"the running launcher", b"the new launcher");
+        fs::write(&script, b"the old script").unwrap();
+        fs::write(t.path().join("version.txt"), b"kit-0.8.0").unwrap();
+        let listed = format!(
+            "{}  scripts\\run.cmd\r\n{}  data\\keys.txt\r\n{}  version.txt\r\n",
+            sum(b"the new script"),
+            sum(b"mine"),
+            sum(b"kit-0.8.0")
+        );
+        fs::write(t.path().join("files.sha256"), listed).unwrap();
+        assert_eq!(
+            cut_off(t.path()),
+            None,
+            "no copy left over: an update that stopped before it copied"
+        );
+        fs::create_dir_all(t.path().join(r"data\update\old")).unwrap();
+        assert_eq!(
+            cut_off(t.path()).as_deref(),
+            Some("The last update stopped before every file was copied. Run UPDATE again.")
+        );
+        // a retry removes data\update first, then fails before it copies (download, signature, tar): the note stays
+        fs::remove_dir_all(t.path().join(r"data\update")).unwrap();
+        assert!(cut_off(t.path()).is_some(), "a failed retry");
+        // only a finished update ends it (`install`)
+        fs::remove_file(t.path().join(CUT_OFF)).unwrap();
+        fs::create_dir_all(t.path().join(r"data\update\old")).unwrap();
+        fs::write(&script, b"the new script").unwrap();
+        assert_eq!(
+            cut_off(t.path()),
+            None,
+            "every file is in: data\\ and Launcher.exe do not count"
+        );
+        // cut while files.sha256 itself was being replaced: moved aside, the new one not (fully) written
+        fs::write(t.path().join("files.sha256"), b"").unwrap();
+        assert!(cut_off(t.path()).is_some(), "an empty files.sha256");
+        fs::remove_file(t.path().join("files.sha256")).unwrap();
+        assert!(cut_off(t.path()).is_some(), "no files.sha256");
+    }
+
+    /// REVIEW #1: a files.sha256 cut off after its first line (Launcher.exe) is not a whole list: the start does not
+    /// swap the staged Launcher onto a half-copied kit and keeps the cut-off note.
+    #[test]
+    fn a_files_sha256_cut_off_after_launcher_exe_is_not_a_whole_kit() {
+        let _globals = crate::text::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::text::set(forza_ui::Lang::En);
+        let t = crate::scratch();
+        let me = t.path().join("Launcher.exe");
+        stage(t.path(), b"the running launcher", b"the new launcher");
+        fs::create_dir_all(t.path().join(r"data\update\old")).unwrap();
+        let truncated = format!("{}  Launcher.exe\r\n", sum(b"the new launcher"));
+        fs::write(t.path().join("files.sha256"), truncated).unwrap();
+        tidy_beside(&me);
+        assert_eq!(fs::read(&me).unwrap(), b"the running launcher");
+        assert!(t.path().join(r"data\update").exists());
+        assert_eq!(
+            cut_off(t.path()).as_deref(),
+            Some("The last update stopped before every file was copied. Run UPDATE again.")
+        );
+        assert!(t.path().join(CUT_OFF).exists());
+    }
+
     /// While another program from the kit folder runs (its update may still be copying), the start finishes no swap.
     #[test]
     fn no_swap_is_finished_while_a_program_from_the_kit_folder_runs() {
         let t = crate::scratch();
         let me = t.path().join("Launcher.exe");
         stage(t.path(), b"the running launcher", b"the new launcher");
+        fs::write(t.path().join("version.txt"), b"kit-0.8.0").unwrap();
         fs::write(
             t.path().join("files.sha256"),
-            format!("{}  Launcher.exe\r\n", sum(b"the new launcher")),
+            format!(
+                "{}  Launcher.exe\r\n{}  version.txt\r\n",
+                sum(b"the new launcher"),
+                sum(b"kit-0.8.0")
+            ),
         )
         .unwrap();
         let other = t.path().join("other.exe");

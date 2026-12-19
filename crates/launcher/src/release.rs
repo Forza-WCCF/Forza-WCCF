@@ -9,20 +9,28 @@ use std::path::{Path, PathBuf};
 /// WCCF_UPDATE_URL points it elsewhere (a `.invalid/` address means no target at all).
 pub const UPDATE_URL: &str = "https://api.github.com/repos/Forza-WCCF/Forza-WCCF/";
 
-/// UPDATE_URL, or the environment variable WCCF_UPDATE_URL when it is set (a self-hosted release target).
-pub fn update_url() -> String {
+/// UPDATE_URL, or the environment variable WCCF_UPDATE_URL when it is set (a self-hosted release target, a mirror).
+/// Anything but https:// is refused, a mirror's address too: anyone on the way could change the list it answers.
+pub fn update_url() -> Result<String, String> {
     update_url_from(env::var("WCCF_UPDATE_URL").ok())
 }
 
-fn update_url_from(env: Option<String>) -> String {
-    env.map(|s| s.trim().to_owned())
+fn update_url_from(env: Option<String>) -> Result<String, String> {
+    let url = env
+        .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| UPDATE_URL.to_owned())
+        .unwrap_or_else(|| UPDATE_URL.to_owned());
+    let https = url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"));
+    if https || invalid(&url) {
+        Ok(url)
+    } else {
+        Err(format!("WCCF_UPDATE_URL {url}: only https:// addresses are asked"))
+    }
 }
 
 /// The release target is a `.invalid/` address: UPDATE finds nothing and nobody is asked.
 pub fn no_target() -> bool {
-    invalid(&update_url())
+    update_url().is_ok_and(|u| invalid(&u))
 }
 
 /// `.invalid` never resolves (RFC 2606): an UPDATE_URL there is no release target.
@@ -140,9 +148,32 @@ mod tests {
 
     #[test]
     fn update_url_env_overrides_the_const() {
-        assert_eq!(update_url_from(None), UPDATE_URL);
-        assert_eq!(update_url_from(Some(" ".into())), UPDATE_URL);
-        assert_eq!(update_url_from(Some("https://x.test/r/".into())), "https://x.test/r/");
+        assert_eq!(update_url_from(None).as_deref(), Ok(UPDATE_URL));
+        assert_eq!(update_url_from(Some(" ".into())).as_deref(), Ok(UPDATE_URL));
+        assert_eq!(
+            update_url_from(Some("https://x.test/r/".into())).as_deref(),
+            Ok("https://x.test/r/")
+        );
+    }
+
+    /// #460: a mirror over plain http is never asked (anyone on the way could change its list); `.invalid` is never
+    /// asked anyway.
+    #[test]
+    fn a_plain_http_update_url_is_refused() {
+        for url in [
+            "http://mirror.test/r/",
+            "HTTP://mirror.test/r/",
+            "ftp://mirror.test/r/",
+            "mirror.test/r/",
+        ] {
+            let e = update_url_from(Some(url.into())).unwrap_err();
+            assert!(e.contains("only https://"), "{url}: {e}");
+        }
+        assert_eq!(
+            update_url_from(Some("HTTPS://x.test/r/".into())).as_deref(),
+            Ok("HTTPS://x.test/r/")
+        );
+        assert!(update_url_from(Some("http://updates.invalid/".into())).is_ok());
     }
 
     #[test]

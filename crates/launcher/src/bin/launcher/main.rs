@@ -95,19 +95,20 @@ struct Shared {
     listed: bool, // `releases` is new: the list gets it
     status: Option<(Tone, String)>,
     update_note: Option<(Tone, String)>,
+    cut_off: bool, // an update a crash cut off (update::tidy): its note stays until an update is done
     available: Option<String>, // the tag of a newer release: the notice stays until UPDATE is opened or done
-    progress: u32,             // of 1000
+    progress: u32, // of 1000
     steps: Option<(u32, u32)>, // the run's "N/M" step lines: N of M
-    stage_secs: [f32; 6],      // the seconds a start's steps take on this PC: the bar's pace
-    timed: [f32; 6],           // the start under way's steps, timed as their lines arrive
-    began: Option<Instant>,    // the job's start
+    stage_secs: [f32; 6], // the seconds a start's steps take on this PC: the bar's pace
+    timed: [f32; 6], // the start under way's steps, timed as their lines arrive
+    began: Option<Instant>, // the job's start
     stage_at: Option<Instant>, // the last step line
-    log: Vec<String>,          // lines for OUTPUT, not shown yet
-    busy: bool,                // a job runs
-    updated: bool,             // an update has just finished: setup runs again
-    failed: bool,              // the last job failed: OUTPUT opens, so its output shows
-    setup_failed: bool,        // its Step::Setup failed: a "game" written before it stays as it was
-    game: Option<u8>,          // a Game step has just ended with this exit code
+    log: Vec<String>, // lines for OUTPUT, not shown yet
+    busy: bool,    // a job runs
+    updated: bool, // an update has just finished: setup runs again
+    failed: bool,  // the last job failed: OUTPUT opens, so its output shows
+    setup_failed: bool, // its Step::Setup failed: a "game" written before it stays as it was
+    game: Option<u8>, // a Game step has just ended with this exit code
     report_open: Option<bool>, // open the report dialog: Some(after a crash)
     report_done: Option<Result<(String, String), String>>, // where the report was saved and its issue link, or why not
     // HOST ARCADE: the arcade room's code, its lobby server and the flag set when that lobby loses it
@@ -125,6 +126,7 @@ static SHARED: Mutex<Shared> = Mutex::new(Shared {
     listed: false,
     status: None,
     update_note: None,
+    cut_off: false,
     available: None,
     progress: 0,
     steps: None,
@@ -157,6 +159,15 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 static MINIMIZED: AtomicBool = AtomicBool::new(false);
 /// The window's context, so the workers can wake it.
 static CTX: OnceLock<egui::Context> = OnceLock::new();
+
+/// An update a crash cut off (update::tidy): the note on UPDATE and on the status line, which the window opens on (PLAY
+/// would show "Ready." there otherwise).
+fn note_cut_off(note: String) {
+    let mut s = shared();
+    s.update_note = Some((Tone::Refused, note.clone()));
+    s.status = Some((Tone::Refused, note));
+    s.cut_off = true;
+}
 
 fn shared() -> MutexGuard<'static, Shared> {
     SHARED.lock().unwrap_or_else(PoisonError::into_inner)
@@ -487,6 +498,8 @@ fn start(steps: Vec<Step>) -> bool {
             s.updated |= updated.is_some(); // sticky: look() clears it, a job that ends first must not lose it
             if updated.is_some() {
                 set_available(&Kit::here(), &mut s, None);
+                s.cut_off = false;
+                s.update_note = None;
             }
             s.failed = failed;
             s.setup_failed = setup_failed;
@@ -805,8 +818,9 @@ fn ask_updates() {
     shared().update_note = Some((Tone::Notice, t("launcher.msg_asking")));
     thread::spawn(|| {
         let kit = Kit::here();
-        let found = update::fetch(kit.edition().name());
         let installed = this_kit(&kit);
+        let found = update::fetch(kit.edition().name())
+            .map(|list| update::checked(list, &installed, forza::release::UPDATE_KEY, update::get));
         if let Ok(list) = &found {
             let _ = std::fs::write(check_file(&kit), unix_now().to_string());
             // the notes of this version and the newest, kept for UPDATE when GitHub does not answer
@@ -821,6 +835,7 @@ fn ask_updates() {
         ASKING.store(false, Ordering::Relaxed);
         {
             let mut s = shared();
+            let answered = found.is_ok();
             match found {
                 Ok(list) if !list.is_empty() => {
                     let newer = update::newest(&list, &installed).map(|r| r.tag.clone());
@@ -837,6 +852,10 @@ fn ask_updates() {
                         tf("launcher.msg_no_answer", &[("error", &plain_error(&e))]),
                     ))
                 }
+            }
+            // an unanswered ask keeps its own reason (UPDATE cannot run then); the note is in today's language
+            if s.cut_off && answered {
+                s.update_note = Some((Tone::Refused, t("launcher.msg_update_cut_off")));
             }
         }
         poke();
@@ -2158,8 +2177,11 @@ fn main() -> ExitCode {
     }
     let kit = Kit::here();
     let first = args.first().map(|a| a.to_string_lossy().to_ascii_lowercase());
-    update::tidy(&kit);
     text::choose(choices::setting(&kit.settings_file(), "language").as_deref());
+    // after the language: the note is the player's words
+    if let Some(note) = update::tidy(&kit) {
+        note_cut_off(note);
+    }
     // a plain start (no arguments): first run, the kit folder gets the installer's name for its edition (link.rs)
     if args.is_empty() {
         match link::first_run(kit.dir(), kit.edition()) {
@@ -2248,6 +2270,17 @@ mod tests {
             let before = lines[..i].iter().rev().find(|l| !l.is_empty() && !l.starts_with("//"));
             assert_eq!(before, Some(&"self.online.hosting();"), "before `{}`", lines[i]);
         }
+    }
+
+    /// #460: a cut-off update is on the status line too, so the start does not say "Ready." on PLAY.
+    #[test]
+    fn a_cut_off_update_is_the_status_line() {
+        note_cut_off("Run UPDATE again.".to_owned());
+        let mut s = shared();
+        let status = s.status.take();
+        (s.update_note, s.cut_off) = (None, false);
+        drop(s);
+        assert_eq!(status, Some((Tone::Refused, "Run UPDATE again.".to_owned())));
     }
 
     /// The title bar and the UPDATE tab show `version(kit)`; the panel's bar shows `Kit::release` (`panel` `Files::status`).

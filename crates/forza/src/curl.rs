@@ -22,11 +22,16 @@ pub fn system32(exe: &str) -> Command {
     }
 }
 
-/// curl.exe that fails on an HTTP error and gives up on a connection that stays silent for a minute.
+/// curl.exe that fails on an HTTP error and gives up on a connection that stays silent for a minute.  Only https:// is
+/// asked, after a redirect too (file:// stays for local copies: the Launcher's tests serve the card pack that way).
 pub fn curl() -> Command {
     let mut cmd = system32("curl.exe");
     cmd.args([
         "-sSfL",
+        "--proto",
+        "=https,file",
+        "--proto-redir",
+        "=https",
         "--connect-timeout",
         "20",
         "--speed-limit",
