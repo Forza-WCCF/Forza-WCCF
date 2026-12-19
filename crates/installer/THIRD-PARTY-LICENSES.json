@@ -634,7 +634,7 @@
     },
     {
       "package_name": "chrono",
-      "package_version": "0.4.45",
+      "package_version": "0.4.46",
       "repository": "https://github.com/chronotope/chrono",
       "license": "MIT OR Apache-2.0",
       "licenses": [
@@ -938,7 +938,7 @@
     },
     {
       "package_name": "ctutils",
-      "package_version": "0.4.6",
+      "package_version": "0.4.9",
       "repository": "https://github.com/RustCrypto/utils",
       "license": "Apache-2.0 OR MIT",
       "licenses": [
@@ -3285,7 +3285,7 @@
     },
     {
       "package_name": "serde",
-      "package_version": "1.0.229",
+      "package_version": "1.0.230",
       "repository": "https://github.com/serde-rs/serde",
       "license": "MIT OR Apache-2.0",
       "licenses": [
@@ -3317,7 +3317,7 @@
     },
     {
       "package_name": "serde_core",
-      "package_version": "1.0.229",
+      "package_version": "1.0.230",
       "repository": "https://github.com/serde-rs/serde",
       "license": "MIT OR Apache-2.0",
       "licenses": [
@@ -3333,7 +3333,7 @@
     },
     {
       "package_name": "serde_derive",
-      "package_version": "1.0.229",
+      "package_version": "1.0.230",
       "repository": "https://github.com/serde-rs/serde",
       "license": "MIT OR Apache-2.0",
       "licenses": [
