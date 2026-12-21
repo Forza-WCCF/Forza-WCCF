@@ -311,6 +311,38 @@ fn host_connect_to_guest_10703_reaches_guest_echo() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A connection to 127.0.0.13:10703 with no guest on seat 3 is closed at once and logged, so it cannot fall through
+/// to the host's own Flycast on 0.0.0.0:10703.
+#[test]
+fn empty_seat_10703_connection_is_closed_and_logged() {
+    let _lock = lock_fixed_ports();
+    let dir = temp_dir("emptyseat");
+    let relay = relay();
+    let (host_log, host_lines) = logger("host");
+    let host = naomi::spawn(config(
+        &relay,
+        Role::Host,
+        dir.join("host.key"),
+        host_log,
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::LOCALHOST,
+    ))
+    .unwrap();
+
+    let mut c = TcpStream::connect(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 13), 10703))
+        .expect("host listener on empty seat 3");
+    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut b = [0u8; 1];
+    match c.read(&mut b) {
+        Ok(0) | Err(_) => {}
+        Ok(n) => panic!("empty seat 3 answered {n} byte(s)"),
+    }
+    wait_logged(&host_lines, "seat 3: no guest, 10703 connection closed");
+
+    drop(host);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Acceptance 3: a stream whose 2-byte header names a port outside the list is closed and logged.
 #[test]
 fn a_stream_header_outside_the_list_is_closed_and_logged() {
@@ -479,4 +511,23 @@ fn windows_binds_guest_address_beside_wildcard_without_reuseaddr() {
         panic!("binding 127.0.0.11:{port} beside 0.0.0.0:{port} without SO_REUSEADDR failed: {e}");
     }
     guest.listen(1).unwrap();
+}
+
+/// Windows reverse bind order: the host binds 127.0.0.11:P at startup; then Flycast starts and binds 0.0.0.0:P
+/// without SO_REUSEADDR.
+#[cfg(windows)]
+#[test]
+fn windows_binds_wildcard_beside_guest_address_without_reuseaddr() {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let specific = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+    specific
+        .bind(&SocketAddr::from(([127, 0, 0, 11], 0)).into())
+        .unwrap();
+    specific.listen(1).unwrap();
+    let port = specific.local_addr().unwrap().as_socket().unwrap().port();
+    let wildcard = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+    if let Err(e) = wildcard.bind(&SocketAddr::from(([0, 0, 0, 0], port)).into()) {
+        panic!("binding 0.0.0.0:{port} beside 127.0.0.11:{port} without SO_REUSEADDR failed: {e}");
+    }
+    wildcard.listen(1).unwrap();
 }

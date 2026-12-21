@@ -6,8 +6,9 @@
 //!   first 2 bytes are [`REVERSE_PORT`] reach the guest's own 127.0.0.1:10703 (Flycast's NetDIMM port).
 //! - Host side: a guest with seat N (1-8) maps to loopback 127.0.0.(10+N). Each guest stream connects to the server
 //!   tree on [`NaomiConfig::server`]:<port> from a socket bound to the guest's address, so wccfd and control see a
-//!   distinct peer IP. Each guest gets a listener on its address:10703; each accepted connection becomes a
-//!   host-to-guest bi-stream headed [`REVERSE_PORT`]. Any header port outside the list is refused and logged.
+//!   distinct peer IP. All eight listeners on 127.0.0.11-18:10703 bind at host start; a connection on an empty seat
+//!   is closed at once and logged, while a guest's connections become host-to-guest bi-streams headed
+//!   [`REVERSE_PORT`]. Any header port outside the list is refused and logged.
 //! - The seat goes in a short handshake on the guest's first bi-stream: one byte, 1-8. A second guest on a seat already
 //!   in use is refused and logged.
 //! - Streams are lz4 frames (`crate::pack`), negotiated by the tunnel's own ALPN [`ALPN`]. The test-only delay
@@ -147,8 +148,10 @@ struct Sh {
     ep: Endpoint,
     relay: RelayMap,
     delay: Duration,
-    /// Host: seats admitted now (`true` = in use).
-    seats: Mutex<[bool; MAX_GUESTS]>,
+    /// Host: the admitted guest on each seat (None = no guest; its 10703 connections are closed at once).
+    seats: Mutex<[Option<Connection>; MAX_GUESTS]>,
+    /// Host: whether each seat's 10703 listener bound at startup (a failed seat stays unusable).
+    usable: [bool; MAX_GUESTS],
     server: Ipv4Addr,
 }
 
@@ -160,7 +163,7 @@ struct SeatGuard {
 
 impl Drop for SeatGuard {
     fn drop(&mut self) {
-        self.sh.seats.lock().unwrap_or_else(PoisonError::into_inner)[self.idx] = false;
+        self.sh.seats.lock().unwrap_or_else(PoisonError::into_inner)[self.idx] = None;
     }
 }
 
@@ -273,13 +276,13 @@ async fn splice(
 // ---- host ----
 
 impl Sh {
-    fn take_seat(self: &Arc<Self>, seat: u8) -> Option<SeatGuard> {
+    fn take_seat(self: &Arc<Self>, seat: u8, conn: &Connection) -> Option<SeatGuard> {
         let idx = usize::from(seat - 1);
         let mut seats = self.seats.lock().unwrap_or_else(PoisonError::into_inner);
-        if seats[idx] {
+        if seats[idx].is_some() {
             return None;
         }
-        seats[idx] = true;
+        seats[idx] = Some(conn.clone());
         Some(SeatGuard {
             sh: self.clone(),
             idx,
@@ -333,22 +336,17 @@ impl Sh {
             conn.close(CLOSE_BAD_HANDSHAKE.into(), b"bad seat");
             return;
         }
-        let Some(guard) = self.take_seat(seat) else {
+        if !self.usable[usize::from(seat - 1)] {
+            (self.log)(&format!("guest {who} refused: seat {seat} has no listener"));
+            conn.close(CLOSE_NO_LISTENER.into(), b"cannot listen for 10703");
+            return;
+        }
+        let Some(guard) = self.take_seat(seat, &conn) else {
             (self.log)(&format!("guest {who} refused: seat {seat} already in use"));
             conn.close(CLOSE_SEAT_IN_USE.into(), b"seat in use");
             return;
         };
         let ip = guest_ip(seat);
-        let listener = match TcpListener::bind(SocketAddrV4::new(ip, REVERSE_PORT)).await {
-            Ok(l) => l,
-            Err(e) => {
-                (self.log)(&format!(
-                    "guest {who}: cannot listen on {ip}:{REVERSE_PORT}: {e}"
-                ));
-                conn.close(CLOSE_NO_LISTENER.into(), b"cannot listen for 10703");
-                return;
-            }
-        };
         if let Err(e) = hw.write_all(&[HANDSHAKE_ACK]).await {
             (self.log)(&format!("guest {who}: handshake answer: {e}"));
             return;
@@ -357,11 +355,6 @@ impl Sh {
         drop(hr);
         (self.log)(&format!("guest {who} -> {ip}"));
         tokio::spawn(watch_path(self.log.clone(), conn.clone()));
-        let reverse = tokio::spawn(self.clone().reverse_accept(
-            conn.clone(),
-            listener,
-            who.clone(),
-        ));
         let mut tasks = JoinSet::new();
         loop {
             match conn.accept_bi().await {
@@ -380,8 +373,6 @@ impl Sh {
                     let why = conn
                         .close_reason()
                         .map_or_else(|| e.to_string(), |w| close_text(&w));
-                    reverse.abort();
-                    let _ = reverse.await;
                     drop(tasks);
                     drop(guard);
                     (self.log)(&format!("guest {who} left: {why}"));
@@ -434,22 +425,32 @@ impl Sh {
         }
     }
 
-    async fn reverse_accept(self: Arc<Self>, conn: Connection, listener: TcpListener, who: String) {
+    async fn reverse_accept(self: Arc<Self>, seat: u8, listener: TcpListener) {
         let mut tasks = JoinSet::new();
         loop {
             match listener.accept().await {
                 Ok((tcp, _)) => {
+                    let conn = {
+                        let seats = self.seats.lock().unwrap_or_else(PoisonError::into_inner);
+                        seats[usize::from(seat - 1)].clone()
+                    };
+                    let Some(conn) = conn else {
+                        (self.log)(&format!(
+                            "seat {seat}: no guest, {REVERSE_PORT} connection closed"
+                        ));
+                        drop(tcp);
+                        continue;
+                    };
                     while tasks.try_join_next().is_some() {}
                     if tasks.len() >= MAX_STREAMS {
                         (self.log)(&format!(
-                            "guest {who}: more than {MAX_STREAMS} streams, a {REVERSE_PORT} connection refused"
+                            "seat {seat}: more than {MAX_STREAMS} streams, a {REVERSE_PORT} connection refused"
                         ));
                         drop(tcp);
                         continue;
                     }
+                    let who = id_text(conn.remote_id().as_bytes());
                     let me = self.clone();
-                    let conn = conn.clone();
-                    let who = who.clone();
                     tasks.spawn(async move {
                         let _ = tcp.set_nodelay(true);
                         match conn.open_bi().await {
@@ -479,7 +480,7 @@ impl Sh {
                     });
                 }
                 Err(e) => {
-                    (self.log)(&format!("guest {who}: {REVERSE_PORT} listener: {e}"));
+                    (self.log)(&format!("seat {seat}: {REVERSE_PORT} listener: {e}"));
                     sleep(Duration::from_millis(100)).await;
                 }
             }
@@ -732,12 +733,27 @@ async fn start(cfg: NaomiConfig) -> io::Result<Started> {
         b = b.clear_ip_transports();
     }
     let ep = b.bind().await.map_err(io::Error::other)?;
+    let mut usable = [false; MAX_GUESTS];
+    let mut host_listeners = Vec::new();
+    if matches!(role, Role::Host) {
+        for seat in 1..=MAX_GUESTS as u8 {
+            let addr = SocketAddrV4::new(guest_ip(seat), REVERSE_PORT);
+            match TcpListener::bind(addr).await {
+                Ok(l) => {
+                    usable[usize::from(seat - 1)] = true;
+                    host_listeners.push((seat, l));
+                }
+                Err(e) => (cfg.log)(&format!("seat {seat}: cannot listen on {addr}: {e}")),
+            }
+        }
+    }
     let sh = Arc::new(Sh {
         log: cfg.log,
         ep,
         relay,
         delay: cfg.delay,
-        seats: Mutex::new([false; MAX_GUESTS]),
+        seats: Mutex::new(std::array::from_fn(|_| None)),
+        usable,
         server: cfg.server,
     });
     let fallback = fallback_for(&cfg.relay);
@@ -760,6 +776,9 @@ async fn start(cfg: NaomiConfig) -> io::Result<Started> {
     }
     match role {
         Role::Host => {
+            for (seat, listener) in host_listeners {
+                tokio::spawn(sh.clone().reverse_accept(seat, listener));
+            }
             (sh.log)(&format!(
                 "wccf0506 host {} (relay {}{only}): guests join on seats 1-{MAX_GUESTS}",
                 sh.ep.id().fmt_short(),
