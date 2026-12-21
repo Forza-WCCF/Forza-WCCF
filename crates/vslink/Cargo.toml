@@ -16,14 +16,14 @@ iroh.workspace = true
 lz4_flex = { version = "0.12.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
+# naomi's host side binds each guest's loopback source address before dialing the server tree; tests also use it
+socket2 = "0.6"
 
 [dev-dependencies]
 # the in-process relay server (iroh::test_utils::run_relay_server) and CaTlsConfig::insecure_skip_verify
 iroh = { workspace = true, features = ["test-utils"] }
 # examples/nat_peer.rs: a test relay bound where the Docker NAT harness's homes reach it (test_utils binds loopback only)
 iroh-relay = { version = "1.4.1", default-features = false, features = ["server", "test-utils"] }
-# tests/arcade.rs: a large receive buffer on the host's relay-port stand-in, so the burst after a stall is not lost there
-socket2 = "0.6"
 
 [lints]
 workspace = true

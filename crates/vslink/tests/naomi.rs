@@ -1,0 +1,482 @@
+//! The WCCF 2005-06 tunnel on one PC: an in-process iroh test relay, a host side whose "server tree" is a TCP echo
+//! on another loopback address, and join sides for seats 1-8. Checked: seat 1 reaches the host echo from 127.0.0.11
+//! and seat 2 from 127.0.0.12; a host connection to 127.0.0.11:10703 reaches the guest's 127.0.0.1:10703 echo; a stream
+//! headed by a port outside the list is closed and logged; a second guest on a used seat is refused and logged.
+
+use forza::service::Log;
+use iroh::tls::CaTlsConfig;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+use vslink::naomi::{self, NaomiConfig, Role};
+
+type Lines = Arc<Mutex<Vec<String>>>;
+
+fn logger(tag: &str) -> (Log, Lines) {
+    let lines: Lines = Arc::default();
+    let (l, tag) = (lines.clone(), tag.to_owned());
+    let log: Log = Arc::new(move |s| {
+        eprintln!("[{tag}] {s}");
+        l.lock().unwrap().push(s.to_owned());
+    });
+    (log, lines)
+}
+
+fn logged(lines: &Lines, what: &str) -> bool {
+    lines.lock().unwrap().iter().any(|l| l.contains(what))
+}
+
+fn wait_logged(lines: &Lines, what: &str) {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        if logged(lines, what) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    panic!(
+        "no log line containing {what:?} in 10 s: {:#?}",
+        lines.lock().unwrap()
+    );
+}
+
+/// Holds a dedicated loopback port so the tests that bind the fixed game ports (59101 and 10703) run one at a time,
+/// even when nextest runs every test in its own process.
+struct FixedPortLock {
+    _l: TcpListener,
+}
+
+fn lock_fixed_ports() -> FixedPortLock {
+    let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 59499);
+    let start = Instant::now();
+    loop {
+        match TcpListener::bind(addr) {
+            Ok(l) => return FixedPortLock { _l: l },
+            Err(_) if start.elapsed() < Duration::from_secs(50) => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => panic!("fixed-port test lock {addr}: {e}"),
+        }
+    }
+}
+
+struct Relay {
+    map: iroh::RelayMap,
+    url: iroh::RelayUrl,
+    _server: iroh_relay::server::Server,
+    rt: tokio::runtime::Runtime,
+}
+
+fn relay() -> Relay {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (map, url, server) = rt.block_on(iroh::test_utils::run_relay_server()).unwrap();
+    Relay {
+        map,
+        url,
+        _server: server,
+        rt,
+    }
+}
+
+fn config(
+    relay: &Relay,
+    role: Role,
+    key: PathBuf,
+    log: Log,
+    server: Ipv4Addr,
+    local: Ipv4Addr,
+) -> NaomiConfig {
+    let mut cfg = NaomiConfig::public(role, key, log);
+    cfg.relay = relay.map.clone();
+    cfg.ca = Some(CaTlsConfig::insecure_skip_verify());
+    cfg.relay_only = true;
+    cfg.server = server;
+    cfg.local = local;
+    cfg
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("vslink_naomi_{name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+/// TCP echo server: records each accepted peer IP, echoes every byte back.
+struct Echo {
+    peers: Arc<Mutex<Vec<IpAddr>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Echo {
+    fn start(addr: SocketAddr) -> Self {
+        let listener =
+            TcpListener::bind(addr).unwrap_or_else(|e| panic!("echo server {addr}: {e}"));
+        listener.set_nonblocking(true).unwrap();
+        let peers: Arc<Mutex<Vec<IpAddr>>> = Arc::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (seen, flag) = (peers.clone(), stop.clone());
+        let thread = thread::spawn(move || {
+            while !flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut c, peer)) => {
+                        seen.lock().unwrap().push(peer.ip());
+                        thread::spawn(move || {
+                            let mut b = [0u8; 4096];
+                            loop {
+                                match c.read(&mut b) {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => {
+                                        if c.write_all(&b[..n]).is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Echo {
+            peers,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn wait_peers(&self, want: &[IpAddr]) {
+        let start = Instant::now();
+        loop {
+            let got = self.peers.lock().unwrap().clone();
+            if got == want {
+                return;
+            }
+            if start.elapsed() > Duration::from_secs(5) {
+                panic!("echo peers {got:?}, wanted {want:?}");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for Echo {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// A round trip through the tunnel to `addr`: the echo server must return `payload` unchanged.
+fn echo_once(addr: SocketAddr, payload: &[u8]) {
+    let mut c = TcpStream::connect(addr).unwrap_or_else(|e| panic!("connect {addr}: {e}"));
+    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    c.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    c.write_all(payload).unwrap();
+    let mut got = vec![0u8; payload.len()];
+    c.read_exact(&mut got)
+        .unwrap_or_else(|e| panic!("read echo from {addr}: {e}"));
+    assert_eq!(got, payload, "echo from {addr}");
+}
+
+/// Acceptance 1: join-side connect to 127.0.0.1:59101 reaches the host-side echo on 59101 as peer 127.0.0.11 (seat
+/// 1); a second guest on seat 2 gets 127.0.0.12.
+#[test]
+fn seats_map_to_guest_addresses_and_forward_to_host_echo() {
+    let _lock = lock_fixed_ports();
+    let dir = temp_dir("seats");
+    let relay = relay();
+    let host_server = Ipv4Addr::new(127, 0, 0, 2);
+    let echo = Echo::start(SocketAddrV4::new(host_server, 59101).into());
+
+    let (host_log, host_lines) = logger("host");
+    let host = naomi::spawn(config(
+        &relay,
+        Role::Host,
+        dir.join("host.key"),
+        host_log,
+        host_server,
+        Ipv4Addr::LOCALHOST,
+    ))
+    .unwrap();
+
+    let (seat1_log, _seat1_lines) = logger("seat1");
+    let seat1 = naomi::spawn(config(
+        &relay,
+        Role::Join {
+            host: host.id,
+            seat: 1,
+        },
+        dir.join("seat1.key"),
+        seat1_log,
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::LOCALHOST,
+    ))
+    .unwrap();
+    wait_logged(
+        &host_lines,
+        &format!("guest {} -> 127.0.0.11", naomi::id_text(&seat1.id)),
+    );
+    echo_once(
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, 59101).into(),
+        b"seat-one",
+    );
+    echo.wait_peers(&[IpAddr::V4(Ipv4Addr::new(127, 0, 0, 11))]);
+
+    // the second guest on this one PC listens on another loopback address (the first holds 127.0.0.1:59101)
+    let seat2_local = Ipv4Addr::new(127, 0, 0, 3);
+    let (seat2_log, _seat2_lines) = logger("seat2");
+    let seat2 = naomi::spawn(config(
+        &relay,
+        Role::Join {
+            host: host.id,
+            seat: 2,
+        },
+        dir.join("seat2.key"),
+        seat2_log,
+        Ipv4Addr::LOCALHOST,
+        seat2_local,
+    ))
+    .unwrap();
+    wait_logged(
+        &host_lines,
+        &format!("guest {} -> 127.0.0.12", naomi::id_text(&seat2.id)),
+    );
+    echo_once(SocketAddrV4::new(seat2_local, 59101).into(), b"seat-two");
+    echo.wait_peers(&[
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 11)),
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 12)),
+    ]);
+    wait_logged(&host_lines, "connection lz4:");
+
+    drop((seat1, seat2, host));
+    drop(echo);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Acceptance 2: a host-side connect to 127.0.0.11:10703 reaches the guest's echo on 127.0.0.1:10703.
+#[test]
+fn host_connect_to_guest_10703_reaches_guest_echo() {
+    let _lock = lock_fixed_ports();
+    let dir = temp_dir("reverse");
+    let relay = relay();
+    let echo = Echo::start(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 10703).into());
+
+    let (host_log, host_lines) = logger("host");
+    let host = naomi::spawn(config(
+        &relay,
+        Role::Host,
+        dir.join("host.key"),
+        host_log,
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::LOCALHOST,
+    ))
+    .unwrap();
+    let (join_log, _join_lines) = logger("join");
+    let join = naomi::spawn(config(
+        &relay,
+        Role::Join {
+            host: host.id,
+            seat: 1,
+        },
+        dir.join("join.key"),
+        join_log,
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::LOCALHOST,
+    ))
+    .unwrap();
+    wait_logged(
+        &host_lines,
+        &format!("guest {} -> 127.0.0.11", naomi::id_text(&join.id)),
+    );
+
+    echo_once(
+        SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 11), 10703).into(),
+        b"reverse-stream",
+    );
+    echo.wait_peers(&[IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+
+    drop((join, host));
+    drop(echo);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Acceptance 3: a stream whose 2-byte header names a port outside the list is closed and logged.
+#[test]
+fn a_stream_header_outside_the_list_is_closed_and_logged() {
+    let _lock = lock_fixed_ports();
+    let dir = temp_dir("badheader");
+    let relay = relay();
+    let (host_log, host_lines) = logger("host");
+    let host = naomi::spawn(config(
+        &relay,
+        Role::Host,
+        dir.join("host.key"),
+        host_log,
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::LOCALHOST,
+    ))
+    .unwrap();
+
+    let pk = iroh::PublicKey::from_bytes(&host.id).unwrap();
+    let map = relay.map.clone();
+    let url = relay.url.clone();
+    let closed = relay.rt.block_on(async move {
+        let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .secret_key(iroh::SecretKey::generate())
+            .relay_mode(iroh::RelayMode::Custom(map))
+            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .clear_address_lookup()
+            .bind()
+            .await
+            .unwrap();
+        ep.online().await;
+        let addr = iroh::EndpointAddr::new(pk).with_relay_url(url);
+        let conn = ep.connect(addr, naomi::ALPN).await.unwrap();
+        // seat handshake, seat 1
+        let (mut hw, mut hr) = conn.open_bi().await.unwrap();
+        hw.write_all(&[1u8]).await.unwrap();
+        hw.finish().unwrap();
+        let mut ack = [0u8; 1];
+        hr.read_exact(&mut ack).await.unwrap();
+        assert_eq!(ack[0], 1);
+        // a header outside the list
+        let (mut w, mut r) = conn.open_bi().await.unwrap();
+        w.write_all(&12345u16.to_le_bytes()).await.unwrap();
+        let mut b = [0u8; 1];
+        let closed = match tokio::time::timeout(Duration::from_secs(10), r.read(&mut b)).await {
+            Ok(Ok(None)) | Ok(Err(_)) => true,
+            Ok(Ok(Some(n))) => panic!("host answered {n} byte(s) on a refused stream"),
+            Err(_) => false,
+        };
+        conn.close(0u8.into(), b"bye");
+        let _ = ep.close().await;
+        closed
+    });
+    assert!(closed, "the refused stream was not closed within 10 s");
+    wait_logged(&host_lines, "stream for port 12345 refused");
+
+    drop(host);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A second guest on a seat already in use is refused: the join fails and the host logs the reason.
+#[test]
+fn a_second_guest_on_a_used_seat_is_refused() {
+    let _lock = lock_fixed_ports();
+    let dir = temp_dir("duplicate");
+    let relay = relay();
+    let (host_log, host_lines) = logger("host");
+    let host = naomi::spawn(config(
+        &relay,
+        Role::Host,
+        dir.join("host.key"),
+        host_log,
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::LOCALHOST,
+    ))
+    .unwrap();
+    let (first_log, _first_lines) = logger("first");
+    let first = naomi::spawn(config(
+        &relay,
+        Role::Join {
+            host: host.id,
+            seat: 1,
+        },
+        dir.join("first.key"),
+        first_log,
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::LOCALHOST,
+    ))
+    .unwrap();
+    wait_logged(
+        &host_lines,
+        &format!("guest {} -> 127.0.0.11", naomi::id_text(&first.id)),
+    );
+
+    let second_key = dir.join("second.key");
+    let second_id = naomi::own_id(&second_key).unwrap();
+    let (second_log, _second_lines) = logger("second");
+    let err = naomi::spawn(config(
+        &relay,
+        Role::Join {
+            host: host.id,
+            seat: 1,
+        },
+        second_key,
+        second_log,
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::new(127, 0, 0, 3),
+    ))
+    .err()
+    .expect("a second guest on seat 1 must be refused");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("seat 1") && msg.contains("in use"),
+        "refusal error: {msg}"
+    );
+    wait_logged(
+        &host_lines,
+        &format!(
+            "guest {} refused: seat 1 already in use",
+            naomi::id_text(&second_id)
+        ),
+    );
+
+    drop((first, host));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `wccf0506-link id --key FILE` makes the key when missing, prints the same id as [`naomi::own_id`] on one stdout
+/// line and exits 0.
+#[test]
+fn id_command_prints_own_id() {
+    let dir = temp_dir("id");
+    let key = dir.join("id.key");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_wccf0506-link"))
+        .args(["id", "--key"])
+        .arg(&key)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "status {:?}, stderr {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let expected = naomi::id_text(&naomi::own_id(&key).unwrap());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "stdout {stdout:?}");
+    assert_eq!(stdout.trim_end(), expected);
+    assert!(key.exists(), "id created the key");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Acceptance 4 (Windows only): the host's own Flycast may hold 0.0.0.0:10703; can the host still bind
+/// 127.0.0.11:10703 without SO_REUSEADDR?
+#[cfg(windows)]
+#[test]
+fn windows_binds_guest_address_beside_wildcard_without_reuseaddr() {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let wildcard = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+    wildcard
+        .bind(&SocketAddr::from(([0, 0, 0, 0], 0)).into())
+        .unwrap();
+    wildcard.listen(1).unwrap();
+    let port = wildcard.local_addr().unwrap().as_socket().unwrap().port();
+    let guest = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+    if let Err(e) = guest.bind(&SocketAddr::from(([127, 0, 0, 11], port)).into()) {
+        panic!("binding 127.0.0.11:{port} beside 0.0.0.0:{port} without SO_REUSEADDR failed: {e}");
+    }
+    guest.listen(1).unwrap();
+}

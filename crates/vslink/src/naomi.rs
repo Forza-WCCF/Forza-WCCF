@@ -1,0 +1,885 @@
+//! The WCCF 2005-06 satellite tunnel: a remote satellite (Flycast) reaches one host's original server tree through
+//! one iroh connection, so the host needs no inbound port (a hole punch, else the relay).
+//!
+//! - Join side (guest PC): listens on 127.0.0.1 TCP at the server tree's game ports ([`FORWARD_PORTS`]); each local
+//!   connection becomes a QUIC bi-stream whose first 2 bytes are the port (u16 LE). Host-opened bi-streams whose
+//!   first 2 bytes are [`REVERSE_PORT`] reach the guest's own 127.0.0.1:10703 (Flycast's NetDIMM port).
+//! - Host side: a guest with seat N (1-8) maps to loopback 127.0.0.(10+N). Each guest stream connects to the server
+//!   tree on [`NaomiConfig::server`]:<port> from a socket bound to the guest's address, so wccfd and control see a
+//!   distinct peer IP. Each guest gets a listener on its address:10703; each accepted connection becomes a
+//!   host-to-guest bi-stream headed [`REVERSE_PORT`]. Any header port outside the list is refused and logged.
+//! - The seat goes in a short handshake on the guest's first bi-stream: one byte, 1-8. A second guest on a seat already
+//!   in use is refused and logged.
+//! - Streams are lz4 frames (`crate::pack`), negotiated by the tunnel's own ALPN [`ALPN`]. The test-only delay
+//!   ([`NaomiConfig::delay`], the CLI's `VSLINK_DELAY_MS` / 2) holds each chunk this much longer.
+
+pub use crate::arcade::{id_text, own_id, parse_id};
+use crate::core::EndpointId;
+use crate::net::{
+    FALLBACK_AFTER, dial_relays, fallback_for, home_or_fall_back, id_short, load_key,
+    public_relays, relay_addr, relay_from, relay_names, watch_path,
+};
+use crate::pack::{Packer, Unpacker, size};
+use forza::service::{Handle, Log};
+use iroh::endpoint::{
+    Connection, IdleTimeout, QuicTransportConfig, RecvStream, SendStream, presets,
+};
+use iroh::tls::CaTlsConfig;
+use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMap, RelayMode};
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+use tokio::time::{interval, sleep, timeout};
+
+/// Both tunnel ends must speak this ALPN: the stream bytes are lz4 frames from the first byte after the port header.
+pub const ALPN: &[u8] = b"forza-wccf/wccf0506/1";
+/// The ports a guest's game dials on its own loopback (control, match instances and pumpken).
+pub const FORWARD_PORTS: [u16; 13] = [
+    59000, 59001, 59002, 59003, 59004, 59005, 59006, 59007, 59008, 59101, 59102, 59104, 59300,
+];
+/// The NetDIMM port the server tree dials back on each satellite.
+pub const REVERSE_PORT: u16 = 10703;
+/// Guests a host serves at once: seats 1-8, the first eight loopback addresses 127.0.0.11-18.
+pub const MAX_GUESTS: usize = 8;
+/// The header a guest sends for a forward stream; `u16` little-endian.
+pub const HEADER_LEN: usize = 2;
+/// Host: the close code for a seat already in use; the guest reads the reason `seat in use`.
+const CLOSE_SEAT_IN_USE: u8 = 1;
+/// Host: the close code for a missing or malformed seat handshake.
+const CLOSE_BAD_HANDSHAKE: u8 = 2;
+/// Host: the close code when its listener on the guest's address:10703 cannot bind.
+const CLOSE_NO_LISTENER: u8 = 3;
+/// Host's answer on the handshake stream once the seat is admitted.
+const HANDSHAKE_ACK: u8 = 1;
+/// Streams a guest may hold open in one direction at once (the game uses a handful; reconnects add).
+const MAX_STREAMS: usize = 64;
+const KEEP_ALIVE: Duration = Duration::from_secs(5);
+/// Above the game's 30 s silence error (2001).
+const IDLE: Duration = Duration::from_secs(60);
+/// How long a local connection waits for the link to the host, and a stream's port header.
+const LINK_WAIT: Duration = Duration::from_secs(20);
+
+/// Whether `port` is one of the game ports the guest forwards to the host.
+pub fn is_forward_port(port: u16) -> bool {
+    FORWARD_PORTS.contains(&port)
+}
+
+/// The guest's loopback address on the host: seat 1 is 127.0.0.11, seat 8 is 127.0.0.18.
+pub fn guest_ip(seat: u8) -> Ipv4Addr {
+    Ipv4Addr::new(127, 0, 0, 10 + seat)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// The server tree's PC: guests dial this endpoint.
+    Host,
+    /// A satellite elsewhere: dials the host's EndpointId and asks for `seat` (1-8).
+    Join { host: EndpointId, seat: u8 },
+}
+
+/// What [`spawn`] needs.
+pub struct NaomiConfig {
+    pub role: Role,
+    /// The relays the endpoint homes on; the host is dialled through these and their fallback (`net::dial_relays`).
+    pub relay: RelayMap,
+    /// Trust for the relay's TLS certificate; None = the embedded web PKI roots.
+    pub ca: Option<CaTlsConfig>,
+    /// No direct paths: everything through the relay (tests).
+    pub relay_only: bool,
+    /// The endpoint's secret key, made on first use (the host's id stays the same across runs).
+    pub key: PathBuf,
+    pub log: Log,
+    /// Test only: held this long more in each direction on this side (`VSLINK_DELAY_MS` / 2); zero in play.
+    pub delay: Duration,
+    /// Host: the loopback address of this PC's server tree that guest streams dial (127.0.0.1 in play; a one-PC test
+    /// uses another loopback address so the join side's listeners and the echo server do not share a port).
+    pub server: Ipv4Addr,
+    /// Join: the loopback address the local forward listeners bind (127.0.0.1 in play; a second guest in a one-PC test
+    /// binds another loopback address).
+    pub local: Ipv4Addr,
+}
+
+impl NaomiConfig {
+    /// What the CLI runs: `net::public_relays` (n0's as the fallback), direct paths allowed, no delay.
+    pub fn public(role: Role, key: PathBuf, log: Log) -> Self {
+        NaomiConfig {
+            role,
+            relay: public_relays(),
+            ca: None,
+            relay_only: false,
+            key,
+            log,
+            delay: Duration::ZERO,
+            server: Ipv4Addr::LOCALHOST,
+            local: Ipv4Addr::LOCALHOST,
+        }
+    }
+
+    /// Uses only `url` instead of `net::public_relays`, with no fallback; `ca_pem` (a PEM file) is then its only
+    /// trusted root.
+    pub fn set_relay(&mut self, url: &str, ca_pem: Option<&Path>) -> Result<(), String> {
+        let (relay, ca) = relay_from(url, ca_pem)?;
+        self.relay = relay;
+        if ca.is_some() {
+            self.ca = ca;
+        }
+        Ok(())
+    }
+}
+
+/// A running tunnel. Dropping `handle` stops it within about 3 s (the endpoint's close, then the runtime's).
+pub struct NaomiLink {
+    pub handle: Handle,
+    /// This endpoint's id (the host's is what guests dial).
+    pub id: EndpointId,
+}
+
+struct Sh {
+    log: Log,
+    ep: Endpoint,
+    relay: RelayMap,
+    delay: Duration,
+    /// Host: seats admitted now (`true` = in use).
+    seats: Mutex<[bool; MAX_GUESTS]>,
+    server: Ipv4Addr,
+}
+
+/// Frees a host seat when the guest's handler ends.
+struct SeatGuard {
+    sh: Arc<Sh>,
+    idx: usize,
+}
+
+impl Drop for SeatGuard {
+    fn drop(&mut self) {
+        self.sh.seats.lock().unwrap_or_else(PoisonError::into_inner)[self.idx] = false;
+    }
+}
+
+fn close_text(why: &iroh::endpoint::ConnectionError) -> String {
+    match why {
+        iroh::endpoint::ConnectionError::ApplicationClosed(c) if !c.reason.is_empty() => {
+            String::from_utf8_lossy(c.reason.as_ref()).into_owned()
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Reads a stream's 2-byte port header (u16 LE), within [`LINK_WAIT`].
+async fn read_port(qr: &mut RecvStream) -> Result<u16, String> {
+    let mut h = [0u8; HEADER_LEN];
+    match timeout(LINK_WAIT, qr.read_exact(&mut h)).await {
+        Ok(Ok(_)) => Ok(u16::from_le_bytes(h)),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(format!(
+            "no {HEADER_LEN}-byte port header in {} s",
+            LINK_WAIT.as_secs()
+        )),
+    }
+}
+
+async fn tcp_to_stream(mut tcp: OwnedReadHalf, mut qw: SendStream, delay: Duration) -> (u64, u64) {
+    let mut packer = Packer::default();
+    let mut buf = vec![0u8; crate::pack::MAX_RAW];
+    let (mut raw, mut wire) = (0u64, 0u64);
+    loop {
+        let n = match tcp.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        raw += n as u64;
+        let frame = packer.pack(&buf[..n]);
+        if !delay.is_zero() {
+            sleep(delay).await;
+        }
+        if qw.write_all(&frame).await.is_err() {
+            break;
+        }
+        wire += frame.len() as u64;
+    }
+    let _ = qw.shutdown().await;
+    (raw, wire)
+}
+
+async fn stream_to_tcp(
+    mut qr: RecvStream,
+    mut tcp: OwnedWriteHalf,
+    delay: Duration,
+    what: &str,
+    log: &Log,
+) -> (u64, u64) {
+    let mut unpacker = Unpacker::default();
+    let mut raw = 0u64;
+    loop {
+        match unpacker.next(&mut qr).await {
+            Ok(Some(chunk)) => {
+                let n = chunk.len() as u64;
+                if !delay.is_zero() {
+                    sleep(delay).await;
+                }
+                if tcp.write_all(&chunk).await.is_err() {
+                    break;
+                }
+                raw += n;
+            }
+            Ok(None) => break,
+            Err(e) => {
+                log(&format!(
+                    "{what}: a bad frame from the other side ({e}), closed"
+                ));
+                break;
+            }
+        }
+    }
+    let _ = tcp.shutdown().await;
+    (unpacker.wire, raw)
+}
+
+/// Both directions between a local TCP connection and a lz4-framed QUIC stream; logs the totals when both end.
+async fn splice(
+    tcp: TcpStream,
+    qr: RecvStream,
+    qw: SendStream,
+    delay: Duration,
+    what: String,
+    log: Log,
+) {
+    let (tr, tw) = tcp.into_split();
+    let (out, inn) = tokio::join!(
+        tcp_to_stream(tr, qw, delay),
+        stream_to_tcp(qr, tw, delay, &what, &log)
+    );
+    log(&format!(
+        "{what} closed ({} bytes out, {} in)",
+        out.0, inn.1
+    ));
+    log(&format!(
+        "{what} lz4: out {} -> {}, in {} -> {}",
+        size(out.0),
+        size(out.1),
+        size(inn.1),
+        size(inn.0)
+    ));
+}
+
+// ---- host ----
+
+impl Sh {
+    fn take_seat(self: &Arc<Self>, seat: u8) -> Option<SeatGuard> {
+        let idx = usize::from(seat - 1);
+        let mut seats = self.seats.lock().unwrap_or_else(PoisonError::into_inner);
+        if seats[idx] {
+            return None;
+        }
+        seats[idx] = true;
+        Some(SeatGuard {
+            sh: self.clone(),
+            idx,
+        })
+    }
+
+    async fn host(self: Arc<Self>) {
+        while let Some(inc) = self.ep.accept().await {
+            let me = self.clone();
+            tokio::spawn(async move {
+                match inc.await {
+                    Ok(c) => me.serve_guest(c).await,
+                    Err(e) => (me.log)(&format!("incoming guest: {e}")),
+                }
+            });
+        }
+    }
+
+    async fn serve_guest(self: Arc<Self>, conn: Connection) {
+        let who = id_text(conn.remote_id().as_bytes());
+        // the seat handshake is the guest's first bi-stream: one byte, 1-8
+        let (mut hw, mut hr) = match timeout(LINK_WAIT, conn.accept_bi()).await {
+            Ok(Ok(x)) => x,
+            Ok(Err(e)) => {
+                (self.log)(&format!("guest {who}: handshake stream: {e}"));
+                return;
+            }
+            Err(_) => {
+                (self.log)(&format!(
+                    "guest {who}: no handshake stream in {} s",
+                    LINK_WAIT.as_secs()
+                ));
+                conn.close(CLOSE_BAD_HANDSHAKE.into(), b"no handshake");
+                return;
+            }
+        };
+        let mut seat_byte = [0u8; 1];
+        if !matches!(
+            timeout(LINK_WAIT, hr.read_exact(&mut seat_byte)).await,
+            Ok(Ok(_))
+        ) {
+            (self.log)(&format!("guest {who}: handshake: bad or missing seat"));
+            conn.close(CLOSE_BAD_HANDSHAKE.into(), b"bad handshake");
+            return;
+        }
+        let seat = seat_byte[0];
+        if !(1..=MAX_GUESTS as u8).contains(&seat) {
+            (self.log)(&format!(
+                "guest {who}: handshake seat {seat} refused: not 1-{MAX_GUESTS}"
+            ));
+            conn.close(CLOSE_BAD_HANDSHAKE.into(), b"bad seat");
+            return;
+        }
+        let Some(guard) = self.take_seat(seat) else {
+            (self.log)(&format!("guest {who} refused: seat {seat} already in use"));
+            conn.close(CLOSE_SEAT_IN_USE.into(), b"seat in use");
+            return;
+        };
+        let ip = guest_ip(seat);
+        let listener = match TcpListener::bind(SocketAddrV4::new(ip, REVERSE_PORT)).await {
+            Ok(l) => l,
+            Err(e) => {
+                (self.log)(&format!(
+                    "guest {who}: cannot listen on {ip}:{REVERSE_PORT}: {e}"
+                ));
+                conn.close(CLOSE_NO_LISTENER.into(), b"cannot listen for 10703");
+                return;
+            }
+        };
+        if let Err(e) = hw.write_all(&[HANDSHAKE_ACK]).await {
+            (self.log)(&format!("guest {who}: handshake answer: {e}"));
+            return;
+        }
+        let _ = hw.shutdown().await;
+        drop(hr);
+        (self.log)(&format!("guest {who} -> {ip}"));
+        tokio::spawn(watch_path(self.log.clone(), conn.clone()));
+        let reverse = tokio::spawn(self.clone().reverse_accept(
+            conn.clone(),
+            listener,
+            who.clone(),
+        ));
+        let mut tasks = JoinSet::new();
+        loop {
+            match conn.accept_bi().await {
+                Ok((mut qw, qr)) => {
+                    while tasks.try_join_next().is_some() {}
+                    if tasks.len() >= MAX_STREAMS {
+                        (self.log)(&format!(
+                            "guest {who}: more than {MAX_STREAMS} streams, one refused"
+                        ));
+                        let _ = qw.shutdown().await;
+                        continue;
+                    }
+                    tasks.spawn(self.clone().guest_stream(qw, qr, who.clone(), seat));
+                }
+                Err(e) => {
+                    let why = conn
+                        .close_reason()
+                        .map_or_else(|| e.to_string(), |w| close_text(&w));
+                    reverse.abort();
+                    let _ = reverse.await;
+                    drop(tasks);
+                    drop(guard);
+                    (self.log)(&format!("guest {who} left: {why}"));
+                    return;
+                }
+            }
+        }
+    }
+
+    async fn guest_stream(
+        self: Arc<Self>,
+        mut qw: SendStream,
+        mut qr: RecvStream,
+        who: String,
+        seat: u8,
+    ) {
+        let port = match read_port(&mut qr).await {
+            Ok(port) => port,
+            Err(e) => {
+                (self.log)(&format!("guest {who}: stream: {e}"));
+                let _ = qw.shutdown().await;
+                return;
+            }
+        };
+        if !is_forward_port(port) {
+            (self.log)(&format!(
+                "guest {who}: stream for port {port} refused: not a WCCF 2005-06 port"
+            ));
+            let _ = qw.shutdown().await;
+            return;
+        }
+        match connect_from(guest_ip(seat), SocketAddrV4::new(self.server, port).into()).await {
+            Ok(tcp) => {
+                let _ = tcp.set_nodelay(true);
+                (self.log)(&format!("guest {who}: port {port} connection"));
+                splice(
+                    tcp,
+                    qr,
+                    qw,
+                    self.delay,
+                    format!("guest {who}: port {port} connection"),
+                    self.log.clone(),
+                )
+                .await;
+            }
+            Err(e) => {
+                (self.log)(&format!("guest {who}: port {port}: {e}"));
+                let _ = qw.shutdown().await;
+            }
+        }
+    }
+
+    async fn reverse_accept(self: Arc<Self>, conn: Connection, listener: TcpListener, who: String) {
+        let mut tasks = JoinSet::new();
+        loop {
+            match listener.accept().await {
+                Ok((tcp, _)) => {
+                    while tasks.try_join_next().is_some() {}
+                    if tasks.len() >= MAX_STREAMS {
+                        (self.log)(&format!(
+                            "guest {who}: more than {MAX_STREAMS} streams, a {REVERSE_PORT} connection refused"
+                        ));
+                        drop(tcp);
+                        continue;
+                    }
+                    let me = self.clone();
+                    let conn = conn.clone();
+                    let who = who.clone();
+                    tasks.spawn(async move {
+                        let _ = tcp.set_nodelay(true);
+                        match conn.open_bi().await {
+                            Ok((mut qw, qr)) => {
+                                if let Err(e) = qw.write_all(&REVERSE_PORT.to_le_bytes()).await {
+                                    (me.log)(&format!(
+                                        "guest {who}: {REVERSE_PORT} connection: {e}"
+                                    ));
+                                    let _ = qw.shutdown().await;
+                                    return;
+                                }
+                                (me.log)(&format!("guest {who}: {REVERSE_PORT} connection"));
+                                splice(
+                                    tcp,
+                                    qr,
+                                    qw,
+                                    me.delay,
+                                    format!("guest {who}: {REVERSE_PORT} connection"),
+                                    me.log.clone(),
+                                )
+                                .await;
+                            }
+                            Err(e) => {
+                                (me.log)(&format!("guest {who}: {REVERSE_PORT} connection: {e}"));
+                            }
+                        }
+                    });
+                }
+                Err(e) => {
+                    (self.log)(&format!("guest {who}: {REVERSE_PORT} listener: {e}"));
+                    sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
+}
+
+/// Host: a TCP connection to `dst` from a socket bound to `src` port 0 (no SO_REUSEADDR): the server tree sees the
+/// guest's own loopback address as the peer.
+async fn connect_from(src: Ipv4Addr, dst: SocketAddr) -> io::Result<TcpStream> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    socket.set_nonblocking(true)?;
+    let bind = SocketAddr::from((src, 0));
+    socket.bind(&bind.into())?;
+    let stream: std::net::TcpStream = socket.into();
+    tokio::net::TcpSocket::from_std_stream(stream)
+        .connect(dst)
+        .await
+}
+
+// ---- join ----
+
+struct Join {
+    sh: Arc<Sh>,
+    host: EndpointAddr,
+    link: watch::Sender<Option<Connection>>,
+    seat: u8,
+}
+
+impl Join {
+    async fn dial(&self) -> Result<Connection, String> {
+        let dial = async {
+            self.sh
+                .ep
+                .connect(self.host.clone(), ALPN)
+                .await
+                .map_err(|e| e.to_string())
+        };
+        match timeout(LINK_WAIT, dial).await {
+            Ok(r) => r,
+            Err(_) => Err(format!("no answer in {} s", LINK_WAIT.as_secs())),
+        }
+    }
+
+    /// The seat handshake: one byte on the guest's first bi-stream, then the host's acknowledgement. A host that
+    /// refuses the seat closes the connection with the reason.
+    async fn handshake(conn: &Connection, seat: u8) -> Result<(), String> {
+        let (mut qw, mut qr) = match timeout(LINK_WAIT, conn.open_bi()).await {
+            Ok(Ok(x)) => x,
+            Ok(Err(e)) => return Err(format!("handshake stream: {e}")),
+            Err(_) => {
+                return Err(format!(
+                    "handshake stream: no answer in {} s",
+                    LINK_WAIT.as_secs()
+                ));
+            }
+        };
+        qw.write_all(&[seat])
+            .await
+            .map_err(|e| format!("handshake: {e}"))?;
+        let _ = qw.shutdown().await;
+        let mut ack = [0u8; 1];
+        match timeout(LINK_WAIT, qr.read_exact(&mut ack)).await {
+            Ok(Ok(_)) if ack[0] == HANDSHAKE_ACK => Ok(()),
+            Ok(Ok(_)) => Err(format!("handshake: unexpected answer {}", ack[0])),
+            Ok(Err(e)) => {
+                let why = match conn.close_reason() {
+                    Some(w) => close_text(&w),
+                    None => match timeout(Duration::from_secs(2), conn.closed()).await {
+                        Ok(w) => close_text(&w),
+                        Err(_) => e.to_string(),
+                    },
+                };
+                Err(format!("the host refused seat {seat}: {why}"))
+            }
+            Err(_) => Err(format!("handshake: no answer in {} s", LINK_WAIT.as_secs())),
+        }
+    }
+
+    async fn connect(&self) -> Result<Connection, String> {
+        let conn = self.dial().await?;
+        if let Err(e) = Self::handshake(&conn, self.seat).await {
+            conn.close(0u8.into(), b"handshake failed");
+            return Err(e);
+        }
+        Ok(conn)
+    }
+
+    /// Keeps the link to the host up: `first` is the one [`spawn`] made; a dropped link is dialled and handshaken
+    /// again.
+    async fn keep(self: Arc<Self>, first: Connection) {
+        let mut conn = first;
+        let mut reconnected = false;
+        loop {
+            self.link.send_replace(Some(conn.clone()));
+            if reconnected {
+                (self.sh.log)(&format!("link to the host up again (seat {})", self.seat));
+            }
+            tokio::spawn(watch_path(self.sh.log.clone(), conn.clone()));
+            let inbound = tokio::spawn(self.clone().from_host(conn.clone()));
+            let why = conn.closed().await;
+            inbound.abort();
+            self.link.send_replace(None);
+            (self.sh.log)(&format!("link to the host down: {why}; dialling again"));
+            conn = loop {
+                match self.connect().await {
+                    Ok(c) => break c,
+                    Err(e) => {
+                        (self.sh.log)(&format!("host: {e}"));
+                        sleep(Duration::from_secs(2)).await;
+                    }
+                }
+            };
+            reconnected = true;
+        }
+    }
+
+    /// Host-opened streams: each must be headed [`REVERSE_PORT`] and is dialled on this PC's 127.0.0.1:10703.
+    async fn from_host(self: Arc<Self>, conn: Connection) {
+        let mut tasks = JoinSet::new();
+        while let Ok((mut qw, mut qr)) = conn.accept_bi().await {
+            while tasks.try_join_next().is_some() {}
+            if tasks.len() >= MAX_STREAMS {
+                (self.sh.log)(&format!(
+                    "host: more than {MAX_STREAMS} streams, one refused"
+                ));
+                let _ = qw.shutdown().await;
+                continue;
+            }
+            let me = self.clone();
+            tasks.spawn(async move {
+                let port = match read_port(&mut qr).await {
+                    Ok(port) => port,
+                    Err(e) => {
+                        (me.sh.log)(&format!("host: stream: {e}"));
+                        let _ = qw.shutdown().await;
+                        return;
+                    }
+                };
+                if port != REVERSE_PORT {
+                    (me.sh.log)(&format!(
+                        "host: stream for port {port} refused: not {REVERSE_PORT}"
+                    ));
+                    let _ = qw.shutdown().await;
+                    return;
+                }
+                let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, REVERSE_PORT);
+                match TcpStream::connect(local).await {
+                    Ok(tcp) => {
+                        let _ = tcp.set_nodelay(true);
+                        (me.sh.log)(&format!("host: {REVERSE_PORT} connection"));
+                        splice(
+                            tcp,
+                            qr,
+                            qw,
+                            me.sh.delay,
+                            format!("host: {REVERSE_PORT} connection"),
+                            me.sh.log.clone(),
+                        )
+                        .await;
+                    }
+                    Err(e) => {
+                        (me.sh.log)(&format!("host: {REVERSE_PORT}: {e}"));
+                        let _ = qw.shutdown().await;
+                    }
+                }
+            });
+        }
+    }
+
+    /// Local connections on one forward port, each a stream to the host headed by the port (u16 LE).
+    async fn accept(self: Arc<Self>, listener: TcpListener, port: u16) {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                continue;
+            };
+            let me = self.clone();
+            tokio::spawn(async move {
+                let _ = tcp.set_nodelay(true);
+                let mut rx = me.link.subscribe();
+                let conn = match timeout(LINK_WAIT, rx.wait_for(Option::is_some)).await {
+                    Ok(Ok(c)) => c.clone().expect("waited for Some"),
+                    _ => {
+                        (me.sh.log)(&format!(
+                            "port {port} connection dropped: no link to the host"
+                        ));
+                        return;
+                    }
+                };
+                match conn.open_bi().await {
+                    Ok((mut qw, qr)) => {
+                        if qw.write_all(&port.to_le_bytes()).await.is_ok() {
+                            splice(
+                                tcp,
+                                qr,
+                                qw,
+                                me.sh.delay,
+                                format!("port {port} connection"),
+                                me.sh.log.clone(),
+                            )
+                            .await;
+                        } else {
+                            (me.sh.log)(&format!("port {port} connection: header write failed"));
+                        }
+                    }
+                    Err(e) => (me.sh.log)(&format!("port {port} connection: {e}")),
+                }
+            });
+        }
+    }
+}
+
+type Started = (
+    Arc<Sh>,
+    Option<(Arc<Join>, Connection, Vec<(u16, TcpListener)>)>,
+);
+
+async fn start(cfg: NaomiConfig) -> io::Result<Started> {
+    if cfg.relay.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "no relay URL"));
+    }
+    let role = cfg.role;
+    if let Role::Join { seat, .. } = role
+        && !(1..=MAX_GUESTS as u8).contains(&seat)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("seat {seat}: not 1-{MAX_GUESTS}"),
+        ));
+    }
+    let relay = dial_relays(&cfg.relay);
+    let transport = QuicTransportConfig::builder()
+        .keep_alive_interval(KEEP_ALIVE)
+        .max_idle_timeout(Some(IdleTimeout::try_from(IDLE).expect("60 s fits")))
+        .build();
+    let mut b = Endpoint::builder(presets::Minimal)
+        .secret_key(load_key(&cfg.key)?)
+        .relay_mode(RelayMode::Custom(cfg.relay.clone()))
+        .clear_address_lookup()
+        .alpns(vec![ALPN.to_vec()])
+        .transport_config(transport);
+    if let Some(ca) = cfg.ca {
+        b = b.ca_tls_config(ca);
+    }
+    if cfg.relay_only {
+        b = b.clear_ip_transports();
+    }
+    let ep = b.bind().await.map_err(io::Error::other)?;
+    let sh = Arc::new(Sh {
+        log: cfg.log,
+        ep,
+        relay,
+        delay: cfg.delay,
+        seats: Mutex::new([false; MAX_GUESTS]),
+        server: cfg.server,
+    });
+    let fallback = fallback_for(&cfg.relay);
+    let only = format!(
+        "{}{}",
+        if fallback.is_empty() {
+            ""
+        } else {
+            ", public relays if it does not answer"
+        },
+        if cfg.relay_only { ", relay only" } else { "" }
+    );
+    let (ep, log) = (sh.ep.clone(), sh.log.clone());
+    tokio::spawn(async move { home_or_fall_back(&ep, &fallback, FALLBACK_AFTER, &log).await });
+    if !sh.delay.is_zero() {
+        (sh.log)(&format!(
+            "test delay: {} ms more each way on this side (VSLINK_DELAY_MS)",
+            sh.delay.as_millis()
+        ));
+    }
+    match role {
+        Role::Host => {
+            (sh.log)(&format!(
+                "wccf0506 host {} (relay {}{only}): guests join on seats 1-{MAX_GUESTS}",
+                sh.ep.id().fmt_short(),
+                relay_names(&cfg.relay)
+            ));
+            Ok((sh, None))
+        }
+        Role::Join {
+            host: host_id,
+            seat,
+        } => {
+            let local_ip = cfg.local;
+            let mut listeners = Vec::with_capacity(FORWARD_PORTS.len());
+            for port in FORWARD_PORTS {
+                let addr = SocketAddrV4::new(local_ip, port);
+                let l = TcpListener::bind(addr).await.map_err(|e| {
+                    io::Error::new(e.kind(), format!("forward listener {addr}: {e}"))
+                })?;
+                listeners.push((port, l));
+            }
+            let pk = PublicKey::from_bytes(&host_id).map_err(io::Error::other)?;
+            let join = Arc::new(Join {
+                host: relay_addr(pk, &sh.relay),
+                sh: sh.clone(),
+                link: watch::channel(None).0,
+                seat,
+            });
+            let ports: Vec<String> = FORWARD_PORTS.iter().map(u16::to_string).collect();
+            (sh.log)(&format!(
+                "wccf0506 join {} to {} seat {seat} (relay {}{only}), TCP {} on {local_ip}",
+                sh.ep.id().fmt_short(),
+                id_short(&host_id),
+                ports.join(","),
+                relay_names(&cfg.relay)
+            ));
+            let first = join.connect().await.map_err(|e| {
+                io::Error::other(format!(
+                    "the host {} did not answer: {e}",
+                    id_short(&host_id)
+                ))
+            })?;
+            (sh.log)(&format!("link to the host up (seat {seat})"));
+            Ok((sh, Some((join, first, listeners))))
+        }
+    }
+}
+
+/// Starts the tunnel on its own thread. Host: returns once the endpoint is bound. Join: once the forward listeners
+/// are bound and the seat handshake with the host succeeded (an error if the host refuses or does not answer within
+/// 20 s).
+pub fn spawn(cfg: NaomiConfig) -> io::Result<NaomiLink> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let (tx, rx) = std::sync::mpsc::channel::<io::Result<EndpointId>>();
+    let thread = std::thread::Builder::new()
+        .name("vslink-wccf0506".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("vslink-wccf0506-rt")
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            };
+            let (sh, join) = match rt.block_on(start(cfg)) {
+                Ok(x) => x,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            };
+            let _ = tx.send(Ok(*sh.ep.id().as_bytes()));
+            rt.block_on(async {
+                match join {
+                    None => {
+                        tokio::spawn(sh.clone().host());
+                    }
+                    Some((j, first, listeners)) => {
+                        tokio::spawn(j.clone().keep(first));
+                        for (port, l) in listeners {
+                            tokio::spawn(j.clone().accept(l, port));
+                        }
+                    }
+                }
+                let mut t = interval(Duration::from_millis(100));
+                while !flag.load(Ordering::Relaxed) {
+                    t.tick().await;
+                }
+                let _ = timeout(Duration::from_secs(2), sh.ep.close()).await;
+            });
+            rt.shutdown_timeout(Duration::from_secs(1));
+        })?;
+    let id = rx
+        .recv()
+        .map_err(|_| io::Error::other("the wccf0506 tunnel's thread ended at start"))??;
+    Ok(NaomiLink {
+        handle: Handle::new(stop, thread),
+        id,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seats_and_ports_map_to_their_loopback_addresses() {
+        assert_eq!(guest_ip(1), Ipv4Addr::new(127, 0, 0, 11));
+        assert_eq!(guest_ip(8), Ipv4Addr::new(127, 0, 0, 18));
+        assert_eq!(FORWARD_PORTS.len(), 13);
+        for port in [59101, 59102, 59104, 59000, 59008, 59300] {
+            assert!(is_forward_port(port), "{port}");
+        }
+        for port in [10703, 59200, 59103, 59110, 59009, 0, u16::MAX] {
+            assert!(!is_forward_port(port), "{port}");
+        }
+    }
+}
