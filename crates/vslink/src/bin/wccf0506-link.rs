@@ -140,6 +140,36 @@ fn room_error(err: RoomError) -> String {
     game_error(code, message)
 }
 
+/// A line for the Hub, and who waits until it is printed.
+type Line = (String, Option<mpsc::Sender<()>>);
+
+/// Prints lines to `out` on its own thread, so that a Hub that stops reading never holds the tunnel's threads or a stop:
+/// what does not fit in the queue is dropped.
+fn printer(mut out: impl Write + Send + 'static) -> mpsc::SyncSender<Line> {
+    let (tx, rx) = mpsc::sync_channel::<Line>(256);
+    std::thread::spawn(move || {
+        for (line, printed) in rx {
+            let _ = out.write_all(line.as_bytes()).and_then(|()| out.flush());
+            if let Some(printed) = printed {
+                let _ = printed.send(());
+            }
+        }
+    });
+    tx
+}
+
+/// The last line: waits until it is printed, at most `limit`.
+fn print_last(printer: &mpsc::SyncSender<Line>, line: String, limit: Duration) {
+    let (tx, rx) = mpsc::channel();
+    let _ = printer.try_send((line, Some(tx)));
+    let _ = rx.recv_timeout(limit);
+}
+
+fn events() -> &'static mpsc::SyncSender<Line> {
+    static EVENTS: OnceLock<mpsc::SyncSender<Line>> = OnceLock::new();
+    EVENTS.get_or_init(|| printer(std::io::stdout()))
+}
+
 /// Prints one line to stdout; a closed or missing stdout is ignored.
 fn print_line(s: &str) {
     let mut out = std::io::stdout().lock();
@@ -149,13 +179,13 @@ fn print_line(s: &str) {
 }
 
 fn print_event(event: serde_json::Value) {
-    print_line(&event.to_string());
+    let _ = events().try_send((format!("{event}\n"), None));
 }
 
 /// Prints the last event, unless one was printed already.
 fn end_event(event: serde_json::Value, code: u8) {
     if END.set(code).is_ok() {
-        print_event(event);
+        print_last(events(), format!("{event}\n"), Duration::from_secs(2));
     }
 }
 
@@ -197,19 +227,36 @@ fn key_dir(key: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-/// A line log appended to `wccf0506-link.log` beside the key; write errors are ignored so a full disk cannot stop the
-/// tunnel.
+/// A log above this is set aside at the start.
+const LOG_KEEP: u64 = 5 << 20;
+/// A log above this is not written further: strangers can make lines all night.
+const LOG_FULL: u64 = 20 << 20;
+
+/// A line log appended to `wccf0506-link.log` beside the key ([`log_file`]).
 fn file_log(key: &Path) -> Result<Log, String> {
     let path = key_dir(key).join("wccf0506-link.log");
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|e| format!("log {}: {e}", path.display()))?;
-    let file = Mutex::new(file);
+    log_file(&path, LOG_KEEP, LOG_FULL).map_err(|e| format!("log {}: {e}", path.display()))
+}
+
+/// Appends lines to `path` up to `full` bytes; a file above `keep` becomes `*.old.log` first. Write errors are ignored
+/// so a full disk cannot stop the tunnel.
+fn log_file(path: &Path, keep: u64, full: u64) -> std::io::Result<Log> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > keep) {
+        // still open in another program: go on in the same file
+        let _ = std::fs::rename(path, path.with_extension("old.log"));
+    }
+    let file = OpenOptions::new().create(true).append(true).open(path)?;
+    let size = file.metadata()?.len();
+    let file = Mutex::new((file, size));
     Ok(Arc::new(move |s: &str| {
         let mut f = file.lock().unwrap_or_else(PoisonError::into_inner);
-        let _ = writeln!(f, "{s}");
+        if f.1 < full {
+            f.1 += s.len() as u64 + 1;
+            let _ = writeln!(f.0, "{s}");
+        }
     }))
 }
 
@@ -290,9 +337,8 @@ fn stop_on_stdin_eof() {
         }
         STOP.store(true, Ordering::Relaxed);
         std::thread::sleep(STOP_LIMIT);
-        // on its own thread: a Hub that no longer reads stdout must not hold the exit
-        std::thread::spawn(end_stopped);
-        std::thread::sleep(Duration::from_millis(500));
+        end_stopped();
+        std::thread::sleep(Duration::from_millis(500)); // the main thread may be printing its own last line
         std::process::exit(END.get().copied().unwrap_or(0).into());
     });
 }
@@ -896,6 +942,55 @@ mod tests {
         assert_eq!(RoomError::Full.code(), ErrorCode::RoomFull);
         assert_eq!(RoomError::Closed.code(), ErrorCode::RoomClosed);
         assert_eq!(RoomError::Other("x".into()).code(), ErrorCode::Lobby);
+    }
+
+    /// A Hub that stops reading: printing goes on without waiting, and the last line waits only its limit. A Hub that
+    /// reads gets every line in order.
+    #[test]
+    fn a_stuck_hub_never_holds_the_program() {
+        struct Stuck;
+        impl Write for Stuck {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                loop {
+                    std::thread::park();
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let stuck = printer(Stuck);
+        let start = Instant::now();
+        print_last(&stuck, "x\n".into(), Duration::from_millis(200));
+        for _ in 0..1000 {
+            let _ = stuck.try_send(("x\n".into(), None));
+        }
+        print_last(&stuck, "x\n".into(), Duration::from_secs(60));
+        assert!(start.elapsed() < Duration::from_secs(10));
+
+        let (reader, writer) = std::io::pipe().unwrap();
+        let out = printer(writer);
+        out.try_send(("one\n".into(), None)).unwrap();
+        print_last(&out, "two\n".into(), Duration::from_secs(10));
+        drop(out);
+        assert_eq!(std::io::read_to_string(reader).unwrap(), "one\ntwo\n");
+    }
+
+    #[test]
+    fn a_big_log_is_set_aside_and_a_full_one_ends() {
+        let dir = std::env::temp_dir().join(format!("vslink_log_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("x.log");
+        let log = log_file(&path, 10, 20).unwrap();
+        for _ in 0..10 {
+            log("12345");
+        }
+        drop(log);
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 4);
+        log_file(&path, 10, 20).unwrap()("new");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
+        assert!(dir.join("x.old.log").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
