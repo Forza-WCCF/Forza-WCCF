@@ -633,13 +633,17 @@ fn ask(addr: SocketAddr, line: &str) -> Result<String, String> {
 
 /// `LOBBY edition`: the desk's answer, or why there is none (`ERR slow` included).
 pub fn fetch(addr: SocketAddr, edition: &str) -> Result<Lobby, String> {
-    Lobby::parse(&ask(
+    let a = ask(
         addr,
         &Ask::Lobby {
             edition: edition.into(),
         }
         .line(),
-    )?)
+    )?;
+    if a.starts_with("ERR") {
+        return Err(a);
+    }
+    Lobby::parse(&a)
 }
 
 /// `OK` true, `GONE` false, anything else the error.
