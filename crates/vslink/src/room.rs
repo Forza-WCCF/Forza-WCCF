@@ -7,6 +7,7 @@
 //! it through the room hook.
 
 use crate::core::EndpointId;
+use crate::error_code::ErrorCode;
 use crate::naomi::{self, Admit, Verdict};
 use forza::online::lobby::{self, Created, Lobby, Peers, Reserved};
 use forza::service::Log;
@@ -96,13 +97,13 @@ pub enum RoomError {
 
 impl RoomError {
     /// The fixed error word the Hub translates.
-    pub fn code(&self) -> &'static str {
+    pub fn code(&self) -> ErrorCode {
         match self {
-            RoomError::Unreachable(_) => "lobby_unreachable",
-            RoomError::Old(_) => "lobby_old",
-            RoomError::Full => "room_full",
-            RoomError::Closed => "room_closed",
-            RoomError::Other(_) => "lobby",
+            RoomError::Unreachable(_) => ErrorCode::LobbyUnreachable,
+            RoomError::Old(_) => ErrorCode::LobbyOld,
+            RoomError::Full => ErrorCode::RoomFull,
+            RoomError::Closed => ErrorCode::RoomClosed,
+            RoomError::Other(_) => ErrorCode::Lobby,
         }
     }
 
