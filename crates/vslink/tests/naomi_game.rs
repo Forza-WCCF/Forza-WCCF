@@ -759,7 +759,7 @@ fn rooms_host_two_guests_by_id_and_code_round_trip_and_stop() {
     let room_code = ready["code"].as_str().expect("room code").to_owned();
     assert_eq!(room_code.len(), 8, "{ready}");
 
-    // rooms shows the room with its max (host 1 + MAX 2 guest seats)
+    // rooms counts the host in both numbers: 1 of 3 (the desk itself says 0 of 2 guest seats)
     let out = Command::new(BIN)
         .args(["rooms", "--lobby"])
         .arg(addr.to_string())
@@ -777,7 +777,7 @@ fn rooms_host_two_guests_by_id_and_code_round_trip_and_stop() {
         .expect("room listed");
     assert_eq!(row["name"], "Sala E2E");
     assert_eq!(row["players"], 1);
-    assert_eq!(row["max"], 2);
+    assert_eq!(row["max"], 3);
 
     // guest 1 joins by id, guest 2 by code (JOIN 0506 + SHOP with each own id, as join --game does)
     let log: Log = Arc::new(|_: &str| {});

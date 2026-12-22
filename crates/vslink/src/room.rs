@@ -198,13 +198,14 @@ pub fn join_room(
     }
 }
 
-/// One public 2005-06 room in the `rooms` event: the host (1) plus the guests seated (`seats`), and MAX.
+/// One public 2005-06 room in the `rooms` event. The desk counts guests only: `players` is its `seats` plus the host,
+/// `max` its MAX plus the host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoomRow {
     pub id: String,
     pub name: String,
     pub players: u32,
-    pub max: u8,
+    pub max: u32,
 }
 
 /// The `LOBBY 2005-06` answer as the Hub's `rooms` rows.
@@ -216,7 +217,7 @@ pub fn room_rows(lobby: &Lobby) -> Vec<RoomRow> {
             id: a.id.clone(),
             name: a.name.clone(),
             players: u32::from(a.seats) + 1,
-            max: a.max,
+            max: u32::from(a.max) + 1,
         })
         .collect()
 }
@@ -617,7 +618,7 @@ mod tests {
     }
 
     #[test]
-    fn room_rows_count_the_host_as_one_player() {
+    fn room_rows_count_the_host_in_players_and_max() {
         let line = r#"{"v":1,"edition":"2005-06","at":1,"shops":[{"id":"r1","name":"Sala","seats":2,"max":4,"state":"open","room":true}]}"#;
         let lob = Lobby::parse(line).unwrap();
         assert_eq!(
@@ -626,7 +627,7 @@ mod tests {
                 id: "r1".into(),
                 name: "Sala".into(),
                 players: 3,
-                max: 4,
+                max: 5,
             }]
         );
     }
