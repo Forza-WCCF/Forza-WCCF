@@ -1,11 +1,11 @@
 //! The WCCF 2005-06 online server folder, its config edits and the first-boot EEPROM (`wccf0506-link --game`).
 //!
 //! `DIR\online\server\` is remade from `DIR\wccf\` at each host start: hard links for programs and data (an edit in
-//! `DIR\wccf\` carries over), real copies of the `.conf` files and of the files the server writes (`control.dat`, the
-//! match store, logs), edited copies of `wccfd.conf` and `control.conf`, and its own `VarDir`
-//! (`DIR/online/server/`, forward slashes, trailing slash) with its `log\`, `store\` and `patch\` folders for the
-//! online season. Nothing in `DIR\wccf\` is written: a hard link is removed (unlinked), never truncated or opened for
-//! writing. A file in `DIR\online\server\` at a path not in `DIR\wccf\` (the season's `control.dat`, logs) stays.
+//! `DIR\wccf\` carries over), real copies of the `.conf` files, edited copies of `wccfd.conf` and `control.conf`, and
+//! its own `VarDir` (`DIR/online/server/`, forward slashes, trailing slash) with its `log\`, `store\` and `patch\`
+//! folders for the online season. Nothing in `DIR\wccf\` is written: a hard link is removed (unlinked), never
+//! truncated or opened for writing. The online season is its own: `control.dat` and everything under `store\` and
+//! `log\` are never copied from `DIR\wccf\`, so online files already there stay untouched at every host start.
 //!
 //! The config edits keep every byte outside the changed lines (the Japanese comments stay in their original bytes,
 //! CRLF or LF as the file has them): `Hostname 127.0.0.1` and `127.0.0.11`..`127.0.0.18` once each (appended when
@@ -409,14 +409,24 @@ fn link_or_copy(src: &Path, dst: &Path) -> Result<(), PrepareError> {
     }
 }
 
-/// Paths that get a real copy rather than a hard link: the configs, and the files the server writes.
+/// Paths that get a real copy rather than a hard link: the configs.
 fn is_copied(rel: &Path) -> bool {
+    rel.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .ends_with(".conf")
+}
+
+/// The online season's own files, never copied from `DIR\wccf\` over the online ones: `control.dat` and everything
+/// under `store\` and `log\`.
+fn is_online_season(rel: &Path) -> bool {
     let name = rel
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if name.ends_with(".conf") || name == "control.dat" {
+    if name == "control.dat" {
         return true;
     }
     matches!(
@@ -435,6 +445,9 @@ fn mirror_file(
     online_dir: &str,
     satellites: u8,
 ) -> Result<(), PrepareError> {
+    if is_online_season(rel) {
+        return Ok(());
+    }
     if !is_copied(rel) {
         return link_or_copy(src, dst);
     }
@@ -831,6 +844,48 @@ mod tests {
         );
         let wccfd = "VarDir\tE:/wccf/\r\nPatchWorkingDir\tE:/x/\r\n";
         assert!(edit_wccfd_conf(wccfd.as_bytes(), "C:/x/").is_err());
+    }
+
+    #[test]
+    fn prepare_server_keeps_the_online_season_across_starts() {
+        let dir = temp("season");
+        let source = dir.join("wccf");
+        let server = dir.join("online").join("server");
+        fs::create_dir_all(source.join("store")).unwrap();
+        fs::create_dir_all(source.join("log")).unwrap();
+        fs::create_dir_all(server.join("store")).unwrap();
+        fs::create_dir_all(server.join("log")).unwrap();
+        for (name, bytes) in [
+            ("wccfd.exe", b"MZ".as_slice()),
+            ("control.exe", b"MZ"),
+            ("match.exe", b"MZ"),
+            ("wccfd.conf", &wccfd_sample("\r\n")[..]),
+            ("control.conf", &control_sample("\r\n")[..]),
+        ] {
+            fs::write(source.join(name), bytes).unwrap();
+        }
+        fs::write(source.join("control.dat"), b"source season").unwrap();
+        fs::write(source.join("store").join("season.dat"), b"source store").unwrap();
+        fs::write(source.join("log").join("wccfd.log"), b"source log").unwrap();
+        fs::write(server.join("control.dat"), b"online season").unwrap();
+        fs::write(server.join("store").join("season.dat"), b"online store").unwrap();
+        fs::write(server.join("log").join("wccfd.log"), b"online log").unwrap();
+        for _ in 0..2 {
+            prepare_server(&dir, 2).unwrap();
+            assert_eq!(
+                fs::read(server.join("control.dat")).unwrap(),
+                b"online season"
+            );
+            assert_eq!(
+                fs::read(server.join("store").join("season.dat")).unwrap(),
+                b"online store"
+            );
+            assert_eq!(
+                fs::read(server.join("log").join("wccfd.log")).unwrap(),
+                b"online log"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
