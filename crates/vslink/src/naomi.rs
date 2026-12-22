@@ -24,7 +24,7 @@ use crate::net::{
 use crate::pack::{Packer, Unpacker, size};
 use forza::service::{Handle, Log};
 use iroh::endpoint::{
-    Connection, IdleTimeout, QuicTransportConfig, RecvStream, SendStream, presets,
+    Connection, ConnectionError, IdleTimeout, QuicTransportConfig, RecvStream, SendStream, presets,
 };
 use iroh::tls::CaTlsConfig;
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMap, RelayMode};
@@ -72,6 +72,9 @@ const MAX_STREAMS: usize = 64;
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
 /// Above the game's 30 s silence error (2001).
 const IDLE: Duration = Duration::from_secs(60);
+/// Join: how long a broken link is dialled again before the host counts as lost. The host may hold the old connection,
+/// and so refuse the seat, for up to [`IDLE`] after this side gave it up; one more dial ([`LINK_WAIT`]) fits after that.
+const LOST_AFTER: Duration = Duration::from_secs(80);
 /// How long a local connection waits for the link to the host, and a stream's port header.
 const LINK_WAIT: Duration = Duration::from_secs(20);
 /// Chunks (16 KiB at most each) one direction holds under the test delay before its reader waits: 17 s of the match's
@@ -144,6 +147,11 @@ pub struct NaomiConfig {
     pub on_seat: Option<SeatHook>,
     /// Host: who may come in ([`Admit`]); None lets in anyone who knows the host's id.
     pub admit: Option<Admit>,
+    /// Silence after which a connection counts as broken ([`IDLE`] in play; tests shorten it).
+    pub idle: Duration,
+    /// Join: how long a broken link may stay down before [`NaomiLink::host_lost`] ([`LOST_AFTER`] in play; tests
+    /// shorten it).
+    pub lost_after: Duration,
 }
 
 impl NaomiConfig {
@@ -161,6 +169,8 @@ impl NaomiConfig {
             local: Ipv4Addr::LOCALHOST,
             on_seat: None,
             admit: None,
+            idle: IDLE,
+            lost_after: LOST_AFTER,
         }
     }
 
@@ -181,6 +191,15 @@ pub struct NaomiLink {
     pub handle: Handle,
     /// This endpoint's id (the host's is what guests dial).
     pub id: EndpointId,
+    lost: Arc<AtomicBool>,
+}
+
+impl NaomiLink {
+    /// Join: the host is gone for good: it stopped, or a broken link stayed down for [`NaomiConfig::lost_after`]. The
+    /// tunnel goes on dialling; the caller decides whether to drop it.
+    pub fn host_lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
 }
 
 struct Sh {
@@ -211,9 +230,9 @@ impl Drop for SeatGuard {
     }
 }
 
-fn close_text(why: &iroh::endpoint::ConnectionError) -> String {
+fn close_text(why: &ConnectionError) -> String {
     match why {
-        iroh::endpoint::ConnectionError::ApplicationClosed(c) if !c.reason.is_empty() => {
+        ConnectionError::ApplicationClosed(c) if !c.reason.is_empty() => {
             String::from_utf8_lossy(c.reason.as_ref()).into_owned()
         }
         other => other.to_string(),
@@ -649,6 +668,8 @@ struct Join {
     host: EndpointAddr,
     link: watch::Sender<Option<Connection>>,
     seat: u8,
+    lost_after: Duration,
+    lost: Arc<AtomicBool>,
 }
 
 impl Join {
@@ -704,7 +725,8 @@ impl Join {
     }
 
     /// Keeps the link to the host up: `first` is the one [`spawn`] made; a dropped link is dialled and handshaken
-    /// again.
+    /// again. Only a host that stops closes a seated guest's connection itself, so that counts as lost at once; any
+    /// other end does after `lost_after` without a new link.
     async fn keep(self: Arc<Self>, first: Connection) {
         let mut conn = first;
         let mut reconnected = false;
@@ -719,14 +741,30 @@ impl Join {
             inbound.abort();
             self.link.send_replace(None);
             (self.sh.log)(&format!("link to the host down: {why}; dialling again"));
-            conn = loop {
-                match self.connect().await {
-                    Ok(c) => break c,
-                    Err(e) => {
-                        (self.sh.log)(&format!("host: {e}"));
-                        sleep(Duration::from_secs(2)).await;
+            let grace = match why {
+                ConnectionError::ApplicationClosed(_) => Duration::ZERO,
+                _ => self.lost_after,
+            };
+            let redial = async {
+                loop {
+                    match self.connect().await {
+                        Ok(c) => break c,
+                        Err(e) => {
+                            (self.sh.log)(&format!("host: {e}"));
+                            sleep(Duration::from_secs(2)).await;
+                        }
                     }
                 }
+            };
+            tokio::pin!(redial);
+            conn = tokio::select! {
+                biased;
+                () = sleep(grace) => {
+                    (self.sh.log)("the host is gone");
+                    self.lost.store(true, Ordering::Relaxed);
+                    redial.await
+                }
+                c = &mut redial => c,
             };
             reconnected = true;
         }
@@ -832,7 +870,7 @@ type Started = (
     Option<(Arc<Join>, Connection, Vec<(u16, TcpListener)>)>,
 );
 
-async fn start(cfg: NaomiConfig) -> io::Result<Started> {
+async fn start(cfg: NaomiConfig, lost: Arc<AtomicBool>) -> io::Result<Started> {
     if cfg.relay.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no relay URL"));
     }
@@ -847,8 +885,10 @@ async fn start(cfg: NaomiConfig) -> io::Result<Started> {
     }
     let relay = dial_relays(&cfg.relay);
     let transport = QuicTransportConfig::builder()
-        .keep_alive_interval(KEEP_ALIVE)
-        .max_idle_timeout(Some(IdleTimeout::try_from(IDLE).expect("60 s fits")))
+        .keep_alive_interval(KEEP_ALIVE.min(cfg.idle / 3))
+        .max_idle_timeout(Some(
+            IdleTimeout::try_from(cfg.idle).map_err(io::Error::other)?,
+        ))
         .build();
     let mut b = Endpoint::builder(presets::Minimal)
         .secret_key(load_key(&cfg.key)?)
@@ -939,6 +979,8 @@ async fn start(cfg: NaomiConfig) -> io::Result<Started> {
                 sh: sh.clone(),
                 link: watch::channel(None).0,
                 seat,
+                lost_after: cfg.lost_after,
+                lost,
             });
             let ports: Vec<String> = FORWARD_PORTS.iter().map(u16::to_string).collect();
             (sh.log)(&format!(
@@ -966,6 +1008,8 @@ async fn start(cfg: NaomiConfig) -> io::Result<Started> {
 pub fn spawn(cfg: NaomiConfig) -> io::Result<NaomiLink> {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
+    let lost = Arc::new(AtomicBool::new(false));
+    let host_lost = lost.clone();
     let (tx, rx) = std::sync::mpsc::channel::<io::Result<EndpointId>>();
     let thread = std::thread::Builder::new()
         .name("vslink-wccf0506".into())
@@ -982,7 +1026,7 @@ pub fn spawn(cfg: NaomiConfig) -> io::Result<NaomiLink> {
                     return;
                 }
             };
-            let (sh, join) = match rt.block_on(start(cfg)) {
+            let (sh, join) = match rt.block_on(start(cfg, host_lost)) {
                 Ok(x) => x,
                 Err(e) => {
                     let _ = tx.send(Err(e));
@@ -1016,6 +1060,7 @@ pub fn spawn(cfg: NaomiConfig) -> io::Result<NaomiLink> {
     Ok(NaomiLink {
         handle: Handle::new(stop, thread),
         id,
+        lost,
     })
 }
 

@@ -22,6 +22,8 @@ pub enum ErrorCode {
     SeatTaken,
     /// Join: the host did not answer, or refused for another reason, before `ready`.
     HostUnreachable,
+    /// Join: after `ready`, the host stopped, or a broken link to it did not come back in time.
+    HostLost,
     /// Join: the host's room does not name this guest.
     NotInRoom,
     /// Host, join, rooms: the lobby did not answer; on a join also the host could not ask it about this guest.
@@ -48,6 +50,7 @@ impl ErrorCode {
             ErrorCode::Tunnel => "tunnel",
             ErrorCode::SeatTaken => "seat_taken",
             ErrorCode::HostUnreachable => "host_unreachable",
+            ErrorCode::HostLost => "host_lost",
             ErrorCode::NotInRoom => "not_in_room",
             ErrorCode::LobbyUnreachable => "lobby_unreachable",
             ErrorCode::LobbyOld => "lobby_old",

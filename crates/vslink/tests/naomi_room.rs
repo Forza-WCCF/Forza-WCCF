@@ -527,3 +527,105 @@ fn join_binary_reports_room_full_and_room_closed() {
     assert_eq!(error_code(&out), "room_closed");
     let _ = fs::remove_dir_all(&game);
 }
+
+/// The host stops normally while a guest plays: the join binary says `host_lost` at once, exits 2 and frees its seat.
+#[test]
+fn join_binary_reports_host_lost_when_the_host_stops() {
+    let _lock = lock_fixed_ports();
+    let mut s = setup("host-stops");
+    let game = temp_path("host-stops-game");
+    fs::create_dir_all(&game).unwrap();
+    let key = s.dir.join("guest.key");
+    let mut guest = ChildProc::spawn(join_command(&s, &game, &key, &["--room", &s.room_id]));
+    let ready = guest.next_event(Duration::from_secs(30));
+    assert_eq!(ready["event"], "ready", "{ready}");
+    s.host.take();
+    let err = guest.next_event(Duration::from_secs(5));
+    assert_eq!(err["event"], "error", "{err}");
+    assert_eq!(err["code"], "host_lost", "{err}");
+    let (status, _) = guest.wait(Duration::from_secs(20));
+    assert_eq!(status.code(), Some(2), "{status:?}");
+    assert!(guest.rx.try_recv().is_err(), "an event after the error");
+    assert_eq!(seats(&s), 0);
+    let _ = fs::remove_dir_all(&game);
+}
+
+/// The host program dies without a goodbye. Back within the limit, the link heals and the host is never lost; gone for
+/// longer, it is.
+#[test]
+fn a_dead_host_is_lost_only_after_the_limit() {
+    let _lock = lock_fixed_ports();
+    let relay = common::relay("dead-host");
+    let dir = temp_path("dead-host");
+    fs::create_dir_all(&dir).unwrap();
+    let key = dir.join("host.key");
+    let host = naomi::own_id(&key).unwrap();
+    let start_host = || {
+        let mut command = Command::new(BIN);
+        command
+            .args(["host", "--key"])
+            .arg(&key)
+            .args(["--relay-url", &relay.url, "--relay-ca"])
+            .arg(&relay.ca_pem);
+        let host = ChildProc::spawn(command);
+        host.rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        host
+    };
+    let lines: Lines = Arc::default();
+    let seen = lines.clone();
+    let count = |what: &str| {
+        let lines = lines.lock().unwrap();
+        lines.iter().filter(|l| l.contains(what)).count()
+    };
+    let wait = |what: &str, n: usize| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while count(what) < n {
+            assert!(
+                Instant::now() < end,
+                "no {what:?}: {:?}",
+                lines.lock().unwrap()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    let running = start_host();
+    // with this short idle time a dial before the host is on the relay fails for good
+    let end = Instant::now() + Duration::from_secs(15);
+    while !fs::read_to_string(dir.join("wccf0506-link.log"))
+        .is_ok_and(|l| l.contains("relay connected"))
+    {
+        assert!(Instant::now() < end, "the host reached no relay");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let mut cfg = NaomiConfig::public(
+        Role::Join { host, seat: 1 },
+        dir.join("guest.key"),
+        Arc::new(move |l: &str| seen.lock().unwrap().push(l.to_owned())),
+    );
+    cfg.relay = relay.map.clone();
+    cfg.ca = Some(CaTlsConfig::insecure_skip_verify());
+    cfg.relay_only = true;
+    cfg.idle = Duration::from_secs(3);
+    cfg.lost_after = Duration::from_secs(8);
+    let guest = naomi::spawn(cfg).unwrap();
+
+    drop(running); // killed
+    let running = start_host();
+    wait("link to the host up again", 1);
+    assert!(!guest.host_lost(), "{:?}", lines.lock().unwrap());
+
+    drop(running);
+    wait("link to the host down", 2);
+    let down = Instant::now();
+    assert!(!guest.host_lost());
+    wait("the host is gone", 1);
+    assert!(
+        down.elapsed() > Duration::from_secs(7),
+        "{:?}",
+        down.elapsed()
+    );
+    assert!(guest.host_lost());
+    drop(guest);
+    let _ = fs::remove_dir_all(&dir);
+}

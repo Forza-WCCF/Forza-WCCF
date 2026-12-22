@@ -485,10 +485,11 @@ fn host_game(args: &[String]) -> Result<(), String> {
         "code": room_code,
     }));
     wait_stop();
-    drop(host_room);
+    // the tunnel first: its close tells the guests at once, while the lobby may take its time over the room
     drop(link);
     drop(child);
     drop(job);
+    drop(host_room);
     print_event(json!({"event": "stopped"}));
     Ok(())
 }
@@ -586,11 +587,22 @@ fn join_game(args: &[String]) -> Result<(), String> {
     }
     let beat = joined.map(|(addr, ticket)| Beat::start(addr, ticket, log));
     print_event(json!({"event": "ready", "node": 10 + seat_no, "server": "127.0.0.1"}));
-    wait_stop();
+    let mut lost = None;
+    while lost.is_none() && !STOP.load(Ordering::Relaxed) {
+        if link.host_lost() {
+            // said before the clean-up, which may wait for the lobby
+            lost = Some(game_error(ErrorCode::HostLost, "the host is gone"));
+        } else {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
     if let Some(beat) = beat {
         beat.release();
     }
     drop(link);
+    if let Some(message) = lost {
+        return Err(message);
+    }
     print_event(json!({"event": "stopped"}));
     Ok(())
 }
