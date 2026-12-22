@@ -2,22 +2,31 @@
 //!
 //! `DIR\online\server\` is remade from `DIR\wccf\` at each host start: hard links for programs and data (an edit in
 //! `DIR\wccf\` carries over), real copies of the `.conf` files, edited copies of `wccfd.conf` and `control.conf`, and
-//! its own `VarDir` (`DIR/online/server/`, forward slashes, trailing slash) with its `log\`, `store\` and `patch\`
-//! folders for the online season. Nothing in `DIR\wccf\` is written: a hard link is removed (unlinked), never
-//! truncated or opened for writing. The online season is its own: `control.dat` and everything under `store\` and
-//! `log\` are never copied from `DIR\wccf\`, so online files already there stay untouched at every host start.
+//! its own `VarDir` with its `log\`, `store\` and `patch\` folders for the online season. Nothing in `DIR\wccf\` is
+//! written: a hard link is removed (unlinked), never truncated or opened for writing. The online season is its own:
+//! `control.dat`, the server's `*.tmp` files and everything under `store\` and `log\` are never copied from
+//! `DIR\wccf\`, so online files already there stay untouched at every host start; `control.dat` is copied to
+//! [`SEASON_BACKUP`] first.
 //!
 //! The config edits keep every byte outside the changed lines (the Japanese comments stay in their original bytes,
 //! CRLF or LF as the file has them): `Hostname 127.0.0.1` and `127.0.0.11`..`127.0.0.18` once each (appended when
-//! missing), `Projector 0`, `Satellite N`, and `VarDir`, `PatchWorkingDir` and `PatchExecDir` into the online folder.
+//! missing), `Projector 0`, `Satellite N`, and `VarDir`, `PatchWorkingDir` and `PatchExecDir` relative to the
+//! online folder, which is the working directory of all three programs: an absolute path would have to survive the
+//! configs' encoding, and control.exe's unquoted `-var` argument to match.exe.
 //!
 //! The first-boot EEPROM `DIR\data\wccf420e.zip.eeprom` (128 bytes) is the game's default settings record; Flycast
 //! writes the satellite's node into it on first boot. It is written only when missing and never overwritten.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
+/// The online season's file as it was before this host start, beside `control.dat`.
+pub const SEASON_BACKUP: &str = "control.dat.bak";
+/// The online server folder as its configs name it.
+const HERE: &str = "./";
 /// The game's EEPROM file under `DIR\data\`.
 pub const EEPROM_FILE: &str = "wccf420e.zip.eeprom";
 /// The port `control.exe` listens on once the server is up.
@@ -38,23 +47,19 @@ pub fn eeprom_bytes() -> [u8; 128] {
     eeprom
 }
 
-/// Writes `DIR\data\wccf420e.zip.eeprom` when it is missing; an existing file is left untouched. Returns whether it
-/// created the file.
+/// Writes `DIR\data\wccf420e.zip.eeprom` when it is missing or empty (a write cut short); any other file is left
+/// untouched. Returns whether it wrote the file.
 pub fn ensure_eeprom(game: &Path) -> io::Result<bool> {
     let data = game.join("data");
     let path = data.join(EEPROM_FILE);
-    if path.exists() {
+    if fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
         return Ok(false);
     }
     fs::create_dir_all(&data)?;
-    match OpenOptions::new().write(true).create_new(true).open(&path) {
-        Ok(mut file) => {
-            file.write_all(&eeprom_bytes())?;
-            Ok(true)
-        }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-        Err(e) => Err(e),
-    }
+    let part = data.join(format!("{EEPROM_FILE}.part"));
+    fs::write(&part, eeprom_bytes())?;
+    fs::rename(&part, &path)?;
+    Ok(true)
 }
 
 fn latin1(bytes: &[u8]) -> String {
@@ -215,8 +220,8 @@ fn set_path(text: &str, key: &str, value: &str) -> Result<String, String> {
 }
 
 /// `wccfd.conf` for the online server folder: the tunnel hostnames (`127.0.0.1`, `127.0.0.11`..`.18`) once each, and
-/// `VarDir`, `PatchWorkingDir`, `PatchExecDir` into the online folder. Every other byte stays as it was.
-pub fn edit_wccfd_conf(bytes: &[u8], online_dir: &str) -> Result<Vec<u8>, String> {
+/// `VarDir`, `PatchWorkingDir`, `PatchExecDir` relative to the online folder. Every other byte stays as it was.
+pub fn edit_wccfd_conf(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let mut text = latin1(bytes);
     if !has_hostname(&text, "127.0.0.1") {
         append_hostname(&mut text, "127.0.0.1");
@@ -227,39 +232,20 @@ pub fn edit_wccfd_conf(bytes: &[u8], online_dir: &str) -> Result<Vec<u8>, String
             append_hostname(&mut text, &ip);
         }
     }
-    let patch_dir = format!("{online_dir}patch/");
-    text = set_path(&text, "VarDir", online_dir)?;
-    text = set_path(&text, "PatchWorkingDir", &patch_dir)?;
-    text = set_path(&text, "PatchExecDir", &patch_dir)?;
+    text = set_path(&text, "VarDir", HERE)?;
+    text = set_path(&text, "PatchWorkingDir", "./patch/")?;
+    text = set_path(&text, "PatchExecDir", "./patch/")?;
     Ok(unlatin1(&text))
 }
 
-/// `control.conf` for `satellites` (the host's own and the guests'): `Projector 0`, `Satellite N`, and `VarDir` into
-/// the online folder. Every other byte stays as it was.
-pub fn edit_control_conf(
-    bytes: &[u8],
-    online_dir: &str,
-    satellites: u8,
-) -> Result<Vec<u8>, String> {
+/// `control.conf` for `satellites` (the host's own and the guests'): `Projector 0`, `Satellite N`, and `VarDir`, the
+/// online folder. Every other byte stays as it was.
+pub fn edit_control_conf(bytes: &[u8], satellites: u8) -> Result<Vec<u8>, String> {
     let mut text = latin1(bytes);
     text = set_number(&text, "Projector", "0")?;
     text = set_number(&text, "Satellite", &satellites.to_string())?;
-    text = set_path(&text, "VarDir", online_dir)?;
+    text = set_path(&text, "VarDir", HERE)?;
     Ok(unlatin1(&text))
-}
-
-/// The online server folder as the configs name it: absolute, forward slashes, trailing slash.
-pub fn online_dir_text(server: &Path) -> io::Result<String> {
-    let mut text = std::path::absolute(server)?
-        .to_string_lossy()
-        .replace('\\', "/");
-    while text.len() > 1 && text.ends_with('/') {
-        text.pop();
-    }
-    if !text.ends_with('/') {
-        text.push('/');
-    }
-    Ok(text)
 }
 
 /// The first server file `DIR\wccf\` lacks, in the order the server needs them; None when all are there.
@@ -376,8 +362,21 @@ fn write_copy(src: &Path, dst: &Path, content: &[u8]) -> Result<(), PrepareError
     fs::write(dst, content).map_err(|e| io_error(dst, e))
 }
 
-/// Hard-links `src` at `dst`, or copies it when a link fails. An existing link to `src` stays; any other file at
-/// `dst` is removed (unlinked) before a new link is made.
+/// Whether `dst` is an earlier copy of `src`: the same size and time of change (a copy keeps the time; FAT drives
+/// store it in 2 s steps).
+fn is_copy_of(src: &Path, dst: &fs::Metadata) -> bool {
+    let Ok(src) = fs::metadata(src) else {
+        return false;
+    };
+    let (Ok(a), Ok(b)) = (src.modified(), dst.modified()) else {
+        return false;
+    };
+    let apart = a.duration_since(b).or_else(|_| b.duration_since(a));
+    src.len() == dst.len() && apart.is_ok_and(|d| d <= Duration::from_secs(2))
+}
+
+/// Hard-links `src` at `dst`, or copies it when a link fails. An existing link to `src` or copy of it stays; any other
+/// file at `dst` is removed (unlinked) before a new link is made.
 fn link_or_copy(src: &Path, dst: &Path) -> Result<(), PrepareError> {
     if let Ok(meta) = fs::symlink_metadata(dst) {
         if meta.is_dir() {
@@ -386,27 +385,15 @@ fn link_or_copy(src: &Path, dst: &Path) -> Result<(), PrepareError> {
                 dst.display()
             )));
         }
-        if !meta.file_type().is_symlink() && same_file(src, dst) {
+        if meta.is_file() && (same_file(src, dst) || is_copy_of(src, &meta)) {
             return Ok(());
         }
         fs::remove_file(dst).map_err(|e| io_error(dst, e))?;
     }
-    match fs::hard_link(src, dst) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            let data = fs::read(src).map_err(|e| io_error(src, e))?;
-            if let Ok(meta) = fs::symlink_metadata(dst) {
-                if meta.is_dir() {
-                    return Err(PrepareError::Io(format!(
-                        "{}: a folder is in the way",
-                        dst.display()
-                    )));
-                }
-                fs::remove_file(dst).map_err(|e| io_error(dst, e))?;
-            }
-            fs::write(dst, &data).map_err(|e| io_error(dst, e))
-        }
+    if fs::hard_link(src, dst).is_err() {
+        fs::copy(src, dst).map_err(|e| io_error(src, e))?;
     }
+    Ok(())
 }
 
 /// Paths that get a real copy rather than a hard link: the configs.
@@ -418,15 +405,15 @@ fn is_copied(rel: &Path) -> bool {
         .ends_with(".conf")
 }
 
-/// The online season's own files, never copied from `DIR\wccf\` over the online ones: `control.dat` and everything
-/// under `store\` and `log\`.
+/// The online season's own files, never copied from `DIR\wccf\` over the online ones: `control.dat` (and copies of
+/// it), the `*.tmp` files control.exe writes beside it, and everything under `store\` and `log\`.
 fn is_online_season(rel: &Path) -> bool {
     let name = rel
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if name == "control.dat" {
+    if name.starts_with("control.dat") || name.ends_with(".tmp") {
         return true;
     }
     matches!(
@@ -438,13 +425,7 @@ fn is_online_season(rel: &Path) -> bool {
     )
 }
 
-fn mirror_file(
-    src: &Path,
-    dst: &Path,
-    rel: &Path,
-    online_dir: &str,
-    satellites: u8,
-) -> Result<(), PrepareError> {
+fn mirror_file(src: &Path, dst: &Path, rel: &Path, satellites: u8) -> Result<(), PrepareError> {
     if is_online_season(rel) {
         return Ok(());
     }
@@ -458,10 +439,8 @@ fn mirror_file(
         .unwrap_or_default()
         .to_ascii_lowercase();
     let content = match name.as_str() {
-        "wccfd.conf" => edit_wccfd_conf(&raw, online_dir).map_err(PrepareError::Config)?,
-        "control.conf" => {
-            edit_control_conf(&raw, online_dir, satellites).map_err(PrepareError::Config)?
-        }
+        "wccfd.conf" => edit_wccfd_conf(&raw).map_err(PrepareError::Config)?,
+        "control.conf" => edit_control_conf(&raw, satellites).map_err(PrepareError::Config)?,
         _ => raw,
     };
     write_copy(src, dst, &content)
@@ -471,11 +450,14 @@ fn mirror_dir(
     root: &Path,
     dir: &Path,
     target_root: &Path,
-    online_dir: &str,
     satellites: u8,
+    stop: &AtomicBool,
 ) -> Result<(), PrepareError> {
     let entries = fs::read_dir(dir).map_err(|e| io_error(dir, e))?;
     for entry in entries {
+        if stop.load(Ordering::Relaxed) {
+            return Err(PrepareError::Io("stopped".into()));
+        }
         let entry = entry.map_err(|e| io_error(dir, e))?;
         let path = entry.path();
         let rel = path
@@ -485,17 +467,22 @@ fn mirror_dir(
         let kind = entry.file_type().map_err(|e| io_error(&path, e))?;
         if kind.is_dir() {
             fs::create_dir_all(&dst).map_err(|e| io_error(&dst, e))?;
-            mirror_dir(root, &path, target_root, online_dir, satellites)?;
+            mirror_dir(root, &path, target_root, satellites, stop)?;
         } else if kind.is_file() {
-            mirror_file(&path, &dst, rel, online_dir, satellites)?;
+            mirror_file(&path, &dst, rel, satellites)?;
         }
     }
     Ok(())
 }
 
 /// Makes `DIR\online\server\` from `DIR\wccf\` (see the module comment) and returns that folder's path.
-/// `satellites` (2-9) goes into `control.conf`'s `Satellite` line.
-pub fn prepare_server(game: &Path, satellites: u8) -> Result<PathBuf, PrepareError> {
+/// `satellites` (2-9) goes into `control.conf`'s `Satellite` line. `stop` ends it between two files (without hard links
+/// the copy is about 1 GB), with an error.
+pub fn prepare_server(
+    game: &Path,
+    satellites: u8,
+    stop: &AtomicBool,
+) -> Result<PathBuf, PrepareError> {
     if let Some(path) = missing_server_file(game) {
         return Err(PrepareError::Missing(path));
     }
@@ -505,21 +492,30 @@ pub fn prepare_server(game: &Path, satellites: u8) -> Result<PathBuf, PrepareErr
         let dir = server.join(sub);
         fs::create_dir_all(&dir).map_err(|e| io_error(&dir, e))?;
     }
-    let online_dir = online_dir_text(&server).map_err(|e| io_error(&server, e))?;
-    mirror_dir(&source, &source, &server, &online_dir, satellites)?;
+    // control.exe empties control.dat before it writes it, and a stop ends it at any moment
+    let season = server.join("control.dat");
+    if fs::metadata(&season).is_ok_and(|m| m.len() > 0) {
+        fs::copy(&season, server.join(SEASON_BACKUP)).map_err(|e| io_error(&season, e))?;
+    }
+    mirror_dir(&source, &source, &server, satellites, stop)?;
     Ok(server)
+}
+
+#[cfg(windows)]
+fn server_processes() -> impl Iterator<Item = forza::procs::Proc> {
+    forza::procs::snapshot().into_iter().filter(|p| {
+        ["wccfd.exe", "control.exe", "match.exe"]
+            .iter()
+            .any(|n| p.name.eq_ignore_ascii_case(n))
+    })
 }
 
 /// A running WCCF 2005-06 server program, when one is already up (`wccfd.exe`, `control.exe`, `match.exe`).
 #[cfg(windows)]
 pub fn running_server_process() -> Option<String> {
-    let mut found = Vec::new();
-    for proc in forza::procs::snapshot() {
-        let name = proc.name.to_ascii_lowercase();
-        if matches!(name.as_str(), "wccfd.exe" | "control.exe" | "match.exe") {
-            found.push(format!("{} (pid {})", proc.name, proc.pid));
-        }
-    }
+    let found: Vec<String> = server_processes()
+        .map(|p| format!("{} (pid {})", p.name, p.pid))
+        .collect();
     (!found.is_empty()).then(|| found.join(", "))
 }
 
@@ -527,6 +523,21 @@ pub fn running_server_process() -> Option<String> {
 pub fn running_server_process() -> Option<String> {
     None
 }
+
+/// Hides the server programs' windows, so that nobody closes the server by closing one. A program that shows a message
+/// box (class `#32770`) stays as it is.
+#[cfg(windows)]
+pub fn hide_server_windows() {
+    for p in server_processes() {
+        let asks = |w: &forza::procs::Window| w.visible && w.class == "#32770";
+        if !forza::procs::windows(p.pid).iter().any(asks) {
+            forza::procs::hide_windows(p.pid);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn hide_server_windows() {}
 
 /// Whether something listens on IPv4 TCP `port`, from Windows' own listening table.
 #[cfg(windows)]
@@ -751,10 +762,9 @@ mod tests {
 
     #[test]
     fn wccfd_conf_edits_keep_every_other_byte_crlf_and_lf() {
-        let online = "E:/games/My WCCF/online/server/";
         for nl in ["\r\n", "\n"] {
             let src = wccfd_sample(nl);
-            let out = edit_wccfd_conf(&src, online).unwrap();
+            let out = edit_wccfd_conf(&src).unwrap();
             assert_eq!(count(&out, SJIS), 1, "Shift-JIS bytes survive");
             // The header's Shift-JIS bytes and every untouched line stay in place; the three paths are new.
             let mut head = Vec::new();
@@ -762,7 +772,7 @@ mod tests {
             head.extend_from_slice(SJIS);
             head.extend_from_slice(
                 format!(
-                    " ####{nl}VarDir\t\t\t\t{online}{nl}Hostname\t\t\t192.168.26.11{nl}Port\t\t\t\t59200{nl}PatchWorkingDir\t\t\t{online}patch/{nl}PatchExecDir\t\t\t{online}patch/{nl}"
+                    " ####{nl}VarDir\t\t\t\t./{nl}Hostname\t\t\t192.168.26.11{nl}Port\t\t\t\t59200{nl}PatchWorkingDir\t\t\t./patch/{nl}PatchExecDir\t\t\t./patch/{nl}"
                 )
                 .as_bytes(),
             );
@@ -787,11 +797,11 @@ mod tests {
             if nl == "\n" {
                 assert!(!out.contains(&b'\r'), "LF input stays LF");
             }
-            assert_eq!(edit_wccfd_conf(&out, online).unwrap(), out, "idempotent");
+            assert_eq!(edit_wccfd_conf(&out).unwrap(), out, "idempotent");
         }
         // Partial tunnel hostnames are not duplicated.
         let partial = "VarDir\tE:/wccf/\nHostname\t192.168.1.1\nHostname\t\t\t127.0.0.12\nPatchWorkingDir\tE:/x/\nPatchExecDir\tD:/y/\n";
-        let out = edit_wccfd_conf(partial.as_bytes(), "C:/g/online/server/").unwrap();
+        let out = edit_wccfd_conf(partial.as_bytes()).unwrap();
         assert_eq!(count(&out, b"Hostname\t\t\t127.0.0.12\n"), 1);
         assert_eq!(count(&out, b"Hostname\t\t\t127.0.0.1\n"), 1);
         assert_eq!(count(&out, b"Hostname\t192.168.1.1\n"), 1);
@@ -804,46 +814,36 @@ mod tests {
 
     #[test]
     fn control_conf_edits_only_the_three_lines_and_keeps_comments() {
-        let online = "E:/games/My WCCF/online/server/";
         for nl in ["\r\n", "\n"] {
             let src = control_sample(nl);
-            let out = edit_control_conf(&src, online, 2).unwrap();
+            let out = edit_control_conf(&src, 2).unwrap();
             assert_eq!(count(&out, SJIS), 1);
             assert_eq!(count(&out, format!("Satellite\t\t\t2{nl}").as_bytes()), 1);
             assert_eq!(count(&out, format!("Projector\t\t\t0{nl}").as_bytes()), 1);
             assert_eq!(count(&out, format!("MatchPrss\t\t\t9{nl}").as_bytes()), 1);
-            assert_eq!(
-                count(&out, format!("VarDir\t\t\t\t{online}{nl}").as_bytes()),
-                1
-            );
+            assert_eq!(count(&out, format!("VarDir\t\t\t\t./{nl}").as_bytes()), 1);
             if nl == "\n" {
                 assert!(!out.contains(&b'\r'));
             }
-            assert_eq!(edit_control_conf(&out, online, 2).unwrap(), out);
-            assert_eq!(edit_control_conf(&out, online, 9).unwrap().len(), out.len());
+            assert_eq!(edit_control_conf(&out, 2).unwrap(), out);
+            assert_eq!(edit_control_conf(&out, 9).unwrap().len(), out.len());
         }
         let commented = "Satellite 1 # commento\r\nProjector 2\r\nVarDir E:/wccf/\r\n";
-        let out = edit_control_conf(commented.as_bytes(), "C:/g/online/server/", 3).unwrap();
+        let out = edit_control_conf(commented.as_bytes(), 3).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "Satellite 3 # commento\r\nProjector 0\r\nVarDir C:/g/online/server/\r\n"
+            "Satellite 3 # commento\r\nProjector 0\r\nVarDir ./\r\n"
         );
     }
 
     #[test]
     fn malformed_config_keys_are_refused() {
         let base = "Satellite\t1\r\nProjector\t2\r\nVarDir\tE:/wccf/\r\n";
-        assert!(
-            edit_control_conf(base.replace("Satellite\t1\r\n", "").as_bytes(), "C:/x/", 2).is_err()
-        );
-        assert!(
-            edit_control_conf(format!("Satellite\t1\r\n{base}").as_bytes(), "C:/x/", 2).is_err()
-        );
-        assert!(
-            edit_control_conf(base.replace("Projector", "Other").as_bytes(), "C:/x/", 2).is_err()
-        );
+        assert!(edit_control_conf(base.replace("Satellite\t1\r\n", "").as_bytes(), 2).is_err());
+        assert!(edit_control_conf(format!("Satellite\t1\r\n{base}").as_bytes(), 2).is_err());
+        assert!(edit_control_conf(base.replace("Projector", "Other").as_bytes(), 2).is_err());
         let wccfd = "VarDir\tE:/wccf/\r\nPatchWorkingDir\tE:/x/\r\n";
-        assert!(edit_wccfd_conf(wccfd.as_bytes(), "C:/x/").is_err());
+        assert!(edit_wccfd_conf(wccfd.as_bytes()).is_err());
     }
 
     #[test]
@@ -871,7 +871,7 @@ mod tests {
         fs::write(server.join("store").join("season.dat"), b"online store").unwrap();
         fs::write(server.join("log").join("wccfd.log"), b"online log").unwrap();
         for _ in 0..2 {
-            prepare_server(&dir, 2).unwrap();
+            prepare_server(&dir, 2, &AtomicBool::new(false)).unwrap();
             assert_eq!(
                 fs::read(server.join("control.dat")).unwrap(),
                 b"online season"
@@ -885,15 +885,44 @@ mod tests {
                 b"online log"
             );
         }
+        // the season is copied before each start, and an emptied file never replaces the good copy
+        for (now, kept) in [("newer", "newer"), ("", "newer")] {
+            fs::write(server.join("control.dat"), now).unwrap();
+            prepare_server(&dir, 2, &AtomicBool::new(false)).unwrap();
+            let copy = fs::read_to_string(server.join(SEASON_BACKUP)).unwrap();
+            assert_eq!(copy, kept);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A drive without hard links: the first start copies, the next keeps what did not change and copies what did. A
+    /// server file that control.exe writes is never taken from the source, and a stop ends the copying.
     #[test]
-    fn online_dir_text_is_absolute_forward_slashes_with_trailing_slash() {
-        let dir = temp("dirtext");
-        let text = online_dir_text(&dir.join("online").join("server")).unwrap();
-        assert!(text.ends_with("/online/server/"), "{text}");
-        assert!(!text.contains('\\'));
+    fn a_kept_copy_is_not_made_again_unless_the_source_changed() {
+        let dir = temp("copy");
+        fs::create_dir_all(&dir).unwrap();
+        let (src, dst) = (dir.join("src.bin"), dir.join("dst.bin"));
+        fs::write(&src, b"one").unwrap();
+        fs::copy(&src, &dst).unwrap();
+        let time = fs::metadata(&src).unwrap().modified().unwrap();
+        let set = |path: &Path, time| {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        set(&dst, time); // Windows' copy keeps it by itself
+        link_or_copy(&src, &dst).unwrap();
+        assert!(!same_file(&src, &dst), "the copy was kept");
+        set(&src, time + Duration::from_secs(10));
+        link_or_copy(&src, &dst).unwrap();
+        assert!(same_file(&src, &dst), "made again");
+
+        assert!(is_online_season(Path::new("Prj[0]_tex_cache.tmp")));
+        assert!(is_online_season(Path::new("control.dat.bak")));
+        assert!(!is_online_season(Path::new("control.exe")));
+
+        let stop = AtomicBool::new(true);
+        assert!(mirror_dir(&dir, &dir, &dir.join("out"), 2, &stop).is_err());
+        assert!(!dir.join("out").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -947,6 +976,12 @@ mod tests {
         fs::write(&path, [1u8]).unwrap();
         assert!(!ensure_eeprom(&dir).unwrap());
         assert_eq!(fs::read(&path).unwrap(), vec![1u8]);
+        fs::write(&path, []).unwrap();
+        assert!(
+            ensure_eeprom(&dir).unwrap(),
+            "an empty file is written again"
+        );
+        assert_eq!(fs::read(&path).unwrap(), eeprom_bytes().to_vec());
         let _ = fs::remove_dir_all(&dir);
     }
 

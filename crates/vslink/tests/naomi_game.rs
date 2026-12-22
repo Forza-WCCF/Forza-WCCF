@@ -543,13 +543,15 @@ fn host_makes_server_folder_and_keeps_source() {
         b"season-data",
         "season file lost"
     );
+    let backup = server.join(naomi_host::SEASON_BACKUP);
+    assert_eq!(fs::read(&backup).unwrap(), b"season-data");
+    fs::remove_file(&backup).unwrap(); // the one file the second start adds
     assert_eq!(
         tree(&server),
         online_after_first,
         "online server folder changed on the second start"
     );
 
-    let online_dir = naomi_host::online_dir_text(&server).unwrap();
     let wccfd_src = fs::read(source.join("wccfd.conf")).unwrap();
     let control_src = fs::read(source.join("control.conf")).unwrap();
     let common_src = fs::read(source.join("common.conf")).unwrap();
@@ -558,11 +560,11 @@ fn host_makes_server_folder_and_keeps_source() {
     let common_online = fs::read(server.join("common.conf")).unwrap();
     assert_eq!(
         wccfd_online,
-        naomi_host::edit_wccfd_conf(&wccfd_src, &online_dir).unwrap()
+        naomi_host::edit_wccfd_conf(&wccfd_src).unwrap()
     );
     assert_eq!(
         control_online,
-        naomi_host::edit_control_conf(&control_src, &online_dir, 2).unwrap()
+        naomi_host::edit_control_conf(&control_src, 2).unwrap()
     );
     assert_eq!(common_online, common_src);
     assert_eq!(
@@ -1095,4 +1097,31 @@ fn host_stop_ends_in_time_when_the_lobby_hangs() {
         !listening(59101) && !listening(59102)
     });
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// A game folder in Japanese, and one with a space: the server's configs name its folder as `./`, so no letter of it
+/// has to survive the configs' encoding.
+#[test]
+fn a_host_in_any_folder_writes_relative_config_paths() {
+    let _lock = lock_fixed_ports();
+    let d = desk();
+    for name in ["ゲーム上太", "My Games"] {
+        let dir = temp_game(name);
+        write_fake_game(&dir);
+        let mut host = HostProc::spawn(&dir, &dir.join("online").join("host.key"), d.addr());
+        let ready = host.next_event(Duration::from_secs(90));
+        assert_eq!(ready["event"], "ready", "{ready}");
+        stop_and_check(&mut host);
+        let server = dir.join("online").join("server");
+        let wccfd =
+            String::from_utf8_lossy(&fs::read(server.join("wccfd.conf")).unwrap()).into_owned();
+        let control =
+            String::from_utf8_lossy(&fs::read(server.join("control.conf")).unwrap()).into_owned();
+        let has = |text: &str, line: &str| text.lines().any(|l| l == line);
+        assert!(has(&wccfd, "VarDir\t\t\t\t./"), "{wccfd}");
+        assert!(has(&wccfd, "PatchWorkingDir\t\t\t./patch/"), "{wccfd}");
+        assert!(has(&wccfd, "PatchExecDir\t\t\t./patch/"), "{wccfd}");
+        assert!(has(&control, "VarDir\t\t\t\t./"), "{control}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

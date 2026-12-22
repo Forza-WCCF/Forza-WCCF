@@ -418,7 +418,7 @@ fn host_game(args: &[String]) -> Result<(), String> {
         .map_err(|e| game_error(ErrorCode::Io, format!("{}: {e}", key.display())))?;
     let host_id = naomi::id_text(&own);
     let log = file_log(&key).map_err(|e| game_error(ErrorCode::Io, e))?;
-    let server = match naomi_host::prepare_server(&game, players) {
+    let server = match naomi_host::prepare_server(&game, players, &STOP) {
         Ok(server) => server,
         Err(e) => {
             let code = match &e {
