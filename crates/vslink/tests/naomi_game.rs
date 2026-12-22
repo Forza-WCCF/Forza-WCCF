@@ -1022,3 +1022,77 @@ fn host_private_room_is_not_listed_and_its_code_joins() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// A desk that accepts and then answers one byte a second for ever: each read is in time, the answer never ends.
+fn dribbling_desk() -> SocketAddr {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for mut c in listener.incoming().flatten() {
+            thread::spawn(move || {
+                while c.write_all(b"x").is_ok() {
+                    thread::sleep(Duration::from_secs(1));
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// A stop ends within 20 s with `stopped`, exit 0 and no server program left, although the lobby never finishes its
+/// answer to `CLOSE`; and the guest's tunnel hears of the stop at once, not after the lobby's delay.
+#[test]
+fn host_stop_ends_in_time_when_the_lobby_hangs() {
+    let _lock = lock_fixed_ports();
+    let d = desk();
+    let proxy = Proxy::start(d.addr());
+    let relay = common::relay("stop-hang");
+    let dir = temp_game("stop-hang");
+    write_fake_game(&dir);
+    let key = dir.join("online").join("host.key");
+    let mut host = HostProc::spawn_args(
+        &dir,
+        &key,
+        proxy.addr,
+        2,
+        &[
+            "--relay-url",
+            relay.url.as_str(),
+            "--relay-ca",
+            relay.ca_pem.to_str().unwrap(),
+        ],
+    );
+    let ready = host.next_event(Duration::from_secs(90));
+    assert_eq!(ready["event"], "ready", "{ready}");
+    let g_key = dir.join("online").join("guest.key");
+    let own = naomi::own_id(&g_key).unwrap();
+    let joined = room::join_room(proxy.addr, ready["room"].as_str().unwrap(), &own).unwrap();
+    let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen = lines.clone();
+    let guest = spawn_guest(
+        &relay,
+        joined.host,
+        joined.seat,
+        Ipv4Addr::new(127, 0, 0, 2),
+        &g_key,
+        Arc::new(move |l: &str| seen.lock().unwrap().push(l.to_owned())),
+    );
+    wait_guest_joined(&host, &[1], Duration::from_secs(30));
+
+    proxy.point(dribbling_desk());
+    let asked = Instant::now();
+    host.close_stdin();
+    eventually("the guest saw the stop", Duration::from_secs(5), || {
+        let lines = lines.lock().unwrap();
+        lines.iter().any(|l| l.contains("link to the host down"))
+    });
+    let left = Duration::from_secs(20).saturating_sub(asked.elapsed());
+    wait_event(&host, left, |e| e["event"] == "stopped");
+    let (status, stderr) = host.wait(Duration::from_secs(20).saturating_sub(asked.elapsed()));
+    assert!(status.success(), "{status:?}: {stderr}");
+    drop(guest); // it listens on 59101 too
+    eventually("fake server ended", Duration::from_secs(5), || {
+        !listening(59101) && !listening(59102)
+    });
+    let _ = fs::remove_dir_all(&dir);
+}

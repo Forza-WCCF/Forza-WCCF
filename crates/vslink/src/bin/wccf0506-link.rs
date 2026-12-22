@@ -40,7 +40,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 use vslink::error_code::ErrorCode;
 use vslink::naomi::{self, NaomiConfig, Role, SeatEvent};
@@ -48,6 +48,10 @@ use vslink::naomi_host::{self, Job, PrepareError};
 use vslink::room::{self, HostRoom, LobbyAddrError, RoomError, RoomHook};
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// With `--game`: the exit code, set by the one `stopped` or `error` line that ends the output.
+static END: OnceLock<u8> = OnceLock::new();
+/// With `--game`: how long after a stop request the clean-up may still take. The Hub kills this program after 20 s.
+const STOP_LIMIT: Duration = Duration::from_secs(15);
 
 #[cfg(unix)]
 fn on_stop() {
@@ -143,10 +147,41 @@ fn print_event(event: serde_json::Value) {
     print_line(&event.to_string());
 }
 
-/// Prints an error event (stdout) and returns its message for the stderr line and exit code 2.
+/// Prints the last event, unless one was printed already.
+fn end_event(event: serde_json::Value, code: u8) {
+    if END.set(code).is_ok() {
+        print_event(event);
+    }
+}
+
+fn end_stopped() {
+    end_event(json!({"event": "stopped"}), 0);
+}
+
+/// How a `--game` command ended: Ok after a stop, also when the stop made a step of the start fail.
+fn ended(result: Result<(), String>) -> Result<(), String> {
+    if result.is_ok() {
+        end_stopped();
+    }
+    if END.get() == Some(&0) {
+        Ok(())
+    } else {
+        result
+    }
+}
+
+/// Ends the output with an error event (`stopped` when a stop was asked for: the failure no longer matters) and
+/// returns the message for the stderr line and exit code 2.
 fn game_error(code: ErrorCode, message: impl Into<String>) -> String {
     let message = message.into();
-    print_event(json!({"event": "error", "code": code.as_str(), "message": &message}));
+    if STOP.load(Ordering::Relaxed) {
+        end_stopped();
+    } else {
+        end_event(
+            json!({"event": "error", "code": code.as_str(), "message": &message}),
+            2,
+        );
+    }
     message
 }
 
@@ -181,7 +216,9 @@ fn wait_stop() {
     }
 }
 
-/// With `--game`: sets [`STOP`] when stdin reaches end-of-file (the Hub closed it or died).
+/// With `--game`: sets [`STOP`] when stdin reaches end-of-file (the Hub closed it or died). A clean-up or a step of the
+/// start still running after [`STOP_LIMIT`] (a lobby that hangs) is cut off by leaving: Windows then ends the server
+/// program with the job, and the lobby drops the room or seat when its heartbeats stop.
 fn stop_on_stdin_eof() {
     std::thread::spawn(|| {
         let mut input = std::io::stdin().lock();
@@ -193,6 +230,11 @@ fn stop_on_stdin_eof() {
             }
         }
         STOP.store(true, Ordering::Relaxed);
+        std::thread::sleep(STOP_LIMIT);
+        // on its own thread: a Hub that no longer reads stdout must not hold the exit
+        std::thread::spawn(end_stopped);
+        std::thread::sleep(Duration::from_millis(500));
+        std::process::exit(END.get().copied().unwrap_or(0).into());
     });
 }
 
@@ -361,8 +403,8 @@ fn host_game(args: &[String]) -> Result<(), String> {
             format!("a WCCF 2005-06 server already runs: {procs}"),
         ));
     }
-    let lobby = lobby_addr_arg(args)?;
     stop_on_stdin_eof();
+    let lobby = lobby_addr_arg(args)?;
     if let Err(e) = naomi_host::ensure_eeprom(&game) {
         return Err(game_error(
             ErrorCode::Io,
@@ -409,7 +451,6 @@ fn host_game(args: &[String]) -> Result<(), String> {
         if STOP.load(Ordering::Relaxed) {
             drop(child);
             drop(job);
-            print_event(json!({"event": "stopped"}));
             return Ok(());
         }
         if let Ok(Some(status)) = child.try_wait() {
@@ -454,7 +495,6 @@ fn host_game(args: &[String]) -> Result<(), String> {
         drop(host_room);
         drop(child);
         drop(job);
-        print_event(json!({"event": "stopped"}));
         return Ok(());
     }
     cfg.admit = Some(host_room.admit());
@@ -490,7 +530,6 @@ fn host_game(args: &[String]) -> Result<(), String> {
     drop(child);
     drop(job);
     drop(host_room);
-    print_event(json!({"event": "stopped"}));
     Ok(())
 }
 
@@ -557,6 +596,10 @@ fn join_game(args: &[String]) -> Result<(), String> {
         let lobby = lobby_addr_arg(args)?;
         let selector = room_text.or(code_text).unwrap_or_default();
         let joined = room::join_room(lobby, selector, &own).map_err(room_error)?;
+        if STOP.load(Ordering::Relaxed) {
+            let _ = lobby::release(lobby, &joined.ticket);
+            return Ok(());
+        }
         let role = Role::Join {
             host: joined.host,
             seat: joined.seat,
@@ -566,25 +609,31 @@ fn join_game(args: &[String]) -> Result<(), String> {
     let mut cfg = NaomiConfig::public(role, key, log.clone());
     apply_relay(&mut cfg, args).map_err(|e| game_error(ErrorCode::Usage, e))?;
     cfg.delay = delay_knob(std::env::var("VSLINK_DELAY_MS").ok().as_deref()) / 2;
-    let link = match naomi::spawn(cfg) {
-        Ok(link) => link,
-        Err(e) => {
+    // on its own thread: a host that does not answer holds it for 20 s and more, and a stop must not wait for that
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || tx.send(naomi::spawn(cfg)));
+    let started = loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(started) => break Some(started),
+            Err(_) if STOP.load(Ordering::Relaxed) => break None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(e) => break Some(Err(std::io::Error::other(e))),
+        }
+    };
+    let link = match started {
+        Some(Ok(link)) if !STOP.load(Ordering::Relaxed) => link,
+        other => {
             if let Some((addr, ticket)) = &joined {
                 let _ = lobby::release(*addr, ticket);
             }
+            let Some(Err(e)) = other else {
+                return Ok(());
+            };
             let message = format!("the tunnel: {e}");
             let code = tunnel_error_code(&message);
             return Err(game_error(code, message));
         }
     };
-    if STOP.load(Ordering::Relaxed) {
-        if let Some((addr, ticket)) = &joined {
-            let _ = lobby::release(*addr, ticket);
-        }
-        drop(link);
-        print_event(json!({"event": "stopped"}));
-        return Ok(());
-    }
     let beat = joined.map(|(addr, ticket)| Beat::start(addr, ticket, log));
     print_event(json!({"event": "ready", "node": 10 + seat_no, "server": "127.0.0.1"}));
     let mut lost = None;
@@ -603,7 +652,6 @@ fn join_game(args: &[String]) -> Result<(), String> {
     if let Some(message) = lost {
         return Err(message);
     }
-    print_event(json!({"event": "stopped"}));
     Ok(())
 }
 
@@ -620,8 +668,8 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     let has_game = args.iter().any(|a| a == "--game");
     match cmd {
-        Some("host") if has_game => return host_game(args),
-        Some("join") if has_game => return join_game(args),
+        Some("host") if has_game => return ended(host_game(args)),
+        Some("join") if has_game => return ended(join_game(args)),
         _ => {}
     }
     let key = PathBuf::from(need(args, "--key")?);

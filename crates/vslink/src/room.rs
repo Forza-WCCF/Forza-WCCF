@@ -531,7 +531,8 @@ fn work(spec: RoomSpec, state: Arc<(Mutex<RoomState>, Condvar)>, log: Log, on_ro
                         Err(e) => err = Some(e),
                     }
                 }
-                let guests = if gone {
+                let stopping = lock.lock().unwrap_or_else(PoisonError::into_inner).stop;
+                let guests = if gone || stopping {
                     None
                 } else {
                     list_at = Instant::now() + GUESTS_EVERY;

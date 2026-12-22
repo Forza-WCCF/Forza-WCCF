@@ -334,28 +334,6 @@ fn seats(setup: &Setup) -> u8 {
         .map_or(0, |r| r.seats)
 }
 
-fn error_code(out: &std::process::Output) -> String {
-    assert_eq!(
-        out.status.code(),
-        Some(2),
-        "exit {:?}, stdout {:?}",
-        out.status,
-        String::from_utf8_lossy(&out.stdout)
-    );
-    let text = String::from_utf8_lossy(&out.stdout);
-    let first = text
-        .lines()
-        .next()
-        .unwrap_or_else(|| panic!("no error line: {out:?}"));
-    let value: Value =
-        serde_json::from_str(first).unwrap_or_else(|e| panic!("not JSON {first:?}: {e}"));
-    assert_eq!(value["event"], "error", "{value}");
-    value["code"]
-        .as_str()
-        .expect("error code string")
-        .to_owned()
-}
-
 /// A stranger who knows the host's tunnel id but holds no ticket is refused (`not_in_room` at the guest), and a guest
 /// the room names is admitted and reaches the echo.
 #[test]
@@ -499,32 +477,28 @@ fn join_binary_reports_room_full_and_room_closed() {
         }
         r => panic!("{r:?}"),
     };
-    let key = game.join("join.key");
+    // stdin stays open: closing it asks for a stop
+    let join_error = |code: &str| {
+        let mut command = Command::new(BIN);
+        command
+            .args(["join", "--game"])
+            .arg(&game)
+            .args(["--code", code, "--key"])
+            .arg(game.join("join.key"))
+            .args(["--lobby"])
+            .arg(addr.to_string());
+        let mut guest = ChildProc::spawn(command);
+        let err = guest.next_event(Duration::from_secs(30));
+        assert_eq!(err["event"], "error", "{err}");
+        let (status, _) = guest.wait(Duration::from_secs(30));
+        assert_eq!(status.code(), Some(2), "{status:?}");
+        err["code"].as_str().unwrap().to_owned()
+    };
 
-    let out = Command::new(BIN)
-        .args(["join", "--game"])
-        .arg(&game)
-        .args(["--code", &made.code, "--key"])
-        .arg(&key)
-        .args(["--lobby"])
-        .arg(addr.to_string())
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert_eq!(error_code(&out), "room_full");
+    assert_eq!(join_error(&made.code), "room_full");
     assert!(lobby::heartbeat(addr, &taken).unwrap());
 
-    let out = Command::new(BIN)
-        .args(["join", "--game"])
-        .arg(&game)
-        .args(["--code", "AAAAAAAA", "--key"])
-        .arg(&key)
-        .args(["--lobby"])
-        .arg(addr.to_string())
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert_eq!(error_code(&out), "room_closed");
+    assert_eq!(join_error("AAAAAAAA"), "room_closed");
     let _ = fs::remove_dir_all(&game);
 }
 
@@ -628,4 +602,29 @@ fn a_dead_host_is_lost_only_after_the_limit() {
     assert!(guest.host_lost());
     drop(guest);
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// Stop while the join still dials a host that does not answer: `stopped`, exit 0, well before the dial's 20 s, and
+/// the seat is free again.
+#[test]
+fn join_binary_stops_during_the_start() {
+    let _lock = lock_fixed_ports();
+    let mut s = setup("stop-start");
+    s.host.take();
+    let game = temp_path("stop-start-game");
+    fs::create_dir_all(&game).unwrap();
+    let key = s.dir.join("guest.key");
+    let mut guest = ChildProc::spawn(join_command(&s, &game, &key, &["--room", &s.room_id]));
+    let end = Instant::now() + Duration::from_secs(10);
+    while seats(&s) == 0 {
+        assert!(Instant::now() < end, "the join took no seat");
+        thread::sleep(Duration::from_millis(50));
+    }
+    guest.close_stdin();
+    let stopped = guest.next_event(Duration::from_secs(10));
+    assert_eq!(stopped["event"], "stopped", "{stopped}");
+    let (status, _) = guest.wait(Duration::from_secs(5));
+    assert!(status.success(), "{status:?}");
+    assert_eq!(seats(&s), 0);
+    let _ = fs::remove_dir_all(&game);
 }
