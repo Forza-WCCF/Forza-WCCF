@@ -82,6 +82,16 @@ pub fn guest_ip(seat: u8) -> Ipv4Addr {
     Ipv4Addr::new(127, 0, 0, 10 + seat)
 }
 
+/// A host-side seat event: a guest admitted on `seat`, or that guest's connection ending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeatEvent {
+    Joined { seat: u8 },
+    Left { seat: u8 },
+}
+
+/// Host callback for [`SeatEvent`]; the CLI with `--game` prints these as JSON lines.
+pub type SeatHook = Arc<dyn Fn(SeatEvent) + Send + Sync>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     /// The server tree's PC: guests dial this endpoint.
@@ -110,6 +120,8 @@ pub struct NaomiConfig {
     /// Join: the loopback address the local forward listeners bind (127.0.0.1 in play; a second guest in a one-PC test
     /// binds another loopback address).
     pub local: Ipv4Addr,
+    /// Host: called when a guest takes a seat and when it leaves; None when nobody listens (plain CLI, tests).
+    pub on_seat: Option<SeatHook>,
 }
 
 impl NaomiConfig {
@@ -125,6 +137,7 @@ impl NaomiConfig {
             delay: Duration::ZERO,
             server: Ipv4Addr::LOCALHOST,
             local: Ipv4Addr::LOCALHOST,
+            on_seat: None,
         }
     }
 
@@ -157,6 +170,7 @@ struct Sh {
     /// Host: whether each seat's 10703 listener bound at startup (a failed seat stays unusable).
     usable: [bool; MAX_GUESTS],
     server: Ipv4Addr,
+    on_seat: Option<SeatHook>,
 }
 
 /// Frees a host seat when the guest's handler ends.
@@ -397,6 +411,9 @@ impl Sh {
         let _ = hw.shutdown().await;
         drop(hr);
         (self.log)(&format!("guest {who} -> {ip}"));
+        if let Some(hook) = &self.on_seat {
+            hook(SeatEvent::Joined { seat });
+        }
         tokio::spawn(watch_path(self.log.clone(), conn.clone()));
         let mut tasks = JoinSet::new();
         loop {
@@ -419,6 +436,9 @@ impl Sh {
                     drop(tasks);
                     drop(guard);
                     (self.log)(&format!("guest {who} left: {why}"));
+                    if let Some(hook) = &self.on_seat {
+                        hook(SeatEvent::Left { seat });
+                    }
                     return;
                 }
             }
@@ -790,6 +810,7 @@ async fn start(cfg: NaomiConfig) -> io::Result<Started> {
             }
         }
     }
+    let on_seat = cfg.on_seat.clone();
     let sh = Arc::new(Sh {
         log: cfg.log,
         ep,
@@ -798,6 +819,7 @@ async fn start(cfg: NaomiConfig) -> io::Result<Started> {
         seats: Mutex::new(std::array::from_fn(|_| None)),
         usable,
         server: cfg.server,
+        on_seat,
     });
     let fallback = fallback_for(&cfg.relay);
     let only = format!(

@@ -18,6 +18,19 @@ rustls-pki-types = { version = "1", features = ["std"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
 # naomi's host side binds each guest's loopback source address before dialing the server tree; tests also use it
 socket2 = "0.6"
+# the Hub's JSON line events (wccf0506-link --game)
+serde_json.workspace = true
+# naomi_host: whether two paths are the same file (a hard link that must be removed, not written)
+same-file = "1.0.6"
+
+[target.'cfg(windows)'.dependencies]
+# wccf0506-link --game: the kill-on-close job holding wccfd.exe, control.exe and match.exe
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 # the in-process relay server (iroh::test_utils::run_relay_server) and CaTlsConfig::insecure_skip_verify

@@ -7131,8 +7131,11 @@ dependencies = [
  "iroh-relay",
  "lz4_flex",
  "rustls-pki-types",
+ "same-file",
+ "serde_json",
  "socket2",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

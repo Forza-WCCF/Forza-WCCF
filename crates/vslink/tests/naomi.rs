@@ -402,6 +402,64 @@ fn a_stream_header_outside_the_list_is_closed_and_logged() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Host seat events: a guest admitted on seat 2 reports `Joined`, and its connection ending reports `Left`.
+#[test]
+fn host_reports_guest_joined_and_left() {
+    use vslink::naomi::SeatEvent;
+    let _lock = lock_fixed_ports();
+    let dir = temp_dir("seats-events");
+    let relay = relay();
+    let events: Arc<Mutex<Vec<SeatEvent>>> = Arc::default();
+    let (host_log, host_lines) = logger("host");
+    let mut host_cfg = config(
+        &relay,
+        Role::Host,
+        dir.join("host.key"),
+        host_log,
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::LOCALHOST,
+    );
+    let seen = events.clone();
+    host_cfg.on_seat = Some(Arc::new(move |event| seen.lock().unwrap().push(event)));
+    let host = naomi::spawn(host_cfg).unwrap();
+    let (join_log, _join_lines) = logger("join");
+    let join = naomi::spawn(config(
+        &relay,
+        Role::Join {
+            host: host.id,
+            seat: 2,
+        },
+        dir.join("join.key"),
+        join_log,
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::LOCALHOST,
+    ))
+    .unwrap();
+    let wait_event = |want: SeatEvent| {
+        let start = Instant::now();
+        loop {
+            if events.lock().unwrap().contains(&want) {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(15),
+                "no {want:?} event in 15 s: {:?}",
+                events.lock().unwrap()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait_event(SeatEvent::Joined { seat: 2 });
+    wait_logged(
+        &host_lines,
+        &format!("guest {} -> 127.0.0.12", naomi::id_text(&join.id)),
+    );
+    drop(join);
+    wait_event(SeatEvent::Left { seat: 2 });
+    drop(host);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A second guest on a seat already in use is refused: the join fails and the host logs the reason.
 #[test]
 fn a_second_guest_on_a_used_seat_is_refused() {

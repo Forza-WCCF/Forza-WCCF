@@ -1,10 +1,12 @@
 //! Direct VS link (docs/ARCHITECTURE.md). `core` is the sans-IO routing logic, `net` the iroh endpoint, sockets and
 //! gmsvr client around it; `arcade` the tunnel from a seat to a 2017-18 arcade on another PC (M2), `naomi` the tunnel
-//! from a WCCF 2005-06 satellite to the host's server tree, `pack` their stream compression.
+//! from a WCCF 2005-06 satellite to the host's server tree, `naomi_host` that host's online server folder, configs
+//! and EEPROM, `pack` their stream compression.
 
 pub mod arcade;
 pub mod core;
 pub mod naomi;
+pub mod naomi_host;
 pub mod net;
 pub mod pack;
 
