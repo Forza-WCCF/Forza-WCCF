@@ -12,7 +12,8 @@
 //! - The seat goes in a short handshake on the guest's first bi-stream: one byte, 1-8. A second guest on a seat already
 //!   in use is refused and logged.
 //! - Streams are lz4 frames (`crate::pack`), negotiated by the tunnel's own ALPN [`ALPN`]. The test-only delay
-//!   ([`NaomiConfig::delay`], the CLI's `VSLINK_DELAY_MS` / 2) holds each chunk this much longer.
+//!   ([`NaomiConfig::delay`], the CLI's `VSLINK_DELAY_MS` / 2) holds each chunk this much longer; reading goes on
+//!   meanwhile, so it adds delay without cutting the rate.
 
 pub use crate::arcade::{id_text, own_id, parse_id};
 use crate::core::EndpointId;
@@ -33,12 +34,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
-use tokio::time::{interval, sleep, timeout};
+use tokio::time::{Instant, interval, sleep, sleep_until, timeout};
 
 /// Both tunnel ends must speak this ALPN: the stream bytes are lz4 frames from the first byte after the port header.
 pub const ALPN: &[u8] = b"forza-wccf/wccf0506/1";
@@ -67,6 +68,9 @@ const KEEP_ALIVE: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(60);
 /// How long a local connection waits for the link to the host, and a stream's port header.
 const LINK_WAIT: Duration = Duration::from_secs(20);
+/// Chunks (16 KiB at most each) one direction holds under the test delay before its reader waits: 17 s of the match's
+/// 60 a second.
+const DELAY_QUEUE: usize = 1024;
 
 /// Whether `port` is one of the game ports the guest forwards to the host.
 pub fn is_forward_port(port: u16) -> bool {
@@ -189,26 +193,67 @@ async fn read_port(qr: &mut RecvStream) -> Result<u16, String> {
     }
 }
 
-async fn tcp_to_stream(mut tcp: OwnedReadHalf, mut qw: SendStream, delay: Duration) -> (u64, u64) {
-    let mut packer = Packer::default();
-    let mut buf = vec![0u8; crate::pack::MAX_RAW];
-    let (mut raw, mut wire) = (0u64, 0u64);
-    loop {
-        let n = match tcp.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
+/// A chunk and when it arrived.
+type Chunk = (Instant, Vec<u8>);
+
+/// The queue between a direction's reader and [`deliver`]; with no delay, one chunk, so the reader keeps the writer's
+/// pace.
+fn delay_queue(delay: Duration) -> (mpsc::Sender<Chunk>, mpsc::Receiver<Chunk>) {
+    mpsc::channel(if delay.is_zero() { 1 } else { DELAY_QUEUE })
+}
+
+/// Runs `read`, which queues chunks, and writes each to `w` at its arrival time plus `delay`, in order. After the
+/// reader ends the queued chunks still go out; a failed write drops the reader. Then shuts `w` down and returns the
+/// bytes written.
+async fn deliver<W: AsyncWrite + Unpin>(
+    read: impl Future<Output = ()>,
+    mut rx: mpsc::Receiver<Chunk>,
+    w: &mut W,
+    delay: Duration,
+) -> u64 {
+    let mut written = 0;
+    {
+        let write = async {
+            while let Some((at, chunk)) = rx.recv().await {
+                if !delay.is_zero() {
+                    sleep_until(at + delay).await;
+                }
+                if w.write_all(&chunk).await.is_err() {
+                    break;
+                }
+                written += chunk.len() as u64;
+            }
         };
-        raw += n as u64;
-        let frame = packer.pack(&buf[..n]);
-        if !delay.is_zero() {
-            sleep(delay).await;
+        tokio::pin!(read, write);
+        tokio::select! {
+            () = &mut write => {}
+            () = &mut read => write.await,
         }
-        if qw.write_all(&frame).await.is_err() {
-            break;
-        }
-        wire += frame.len() as u64;
     }
-    let _ = qw.shutdown().await;
+    let _ = w.shutdown().await;
+    written
+}
+
+async fn tcp_to_stream(mut tcp: OwnedReadHalf, mut qw: SendStream, delay: Duration) -> (u64, u64) {
+    let (tx, rx) = delay_queue(delay);
+    let mut raw = 0u64;
+    let read = async {
+        let tx = tx; // dropped when reading ends, which ends the writer once the queue is empty
+        let mut packer = Packer::default();
+        let mut buf = vec![0u8; crate::pack::MAX_RAW];
+        loop {
+            let n = match tcp.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            raw += n as u64;
+            let frame = packer.pack(&buf[..n]);
+            if tx.send((Instant::now(), frame)).await.is_err() {
+                break;
+            }
+        }
+    };
+    let wire = deliver(read, rx, &mut qw, delay).await;
     (raw, wire)
 }
 
@@ -219,30 +264,28 @@ async fn stream_to_tcp(
     what: &str,
     log: &Log,
 ) -> (u64, u64) {
+    let (tx, rx) = delay_queue(delay);
     let mut unpacker = Unpacker::default();
-    let mut raw = 0u64;
-    loop {
-        match unpacker.next(&mut qr).await {
-            Ok(Some(chunk)) => {
-                let n = chunk.len() as u64;
-                if !delay.is_zero() {
-                    sleep(delay).await;
+    let read = async {
+        let tx = tx;
+        loop {
+            match unpacker.next(&mut qr).await {
+                Ok(Some(chunk)) => {
+                    if tx.send((Instant::now(), chunk)).await.is_err() {
+                        break;
+                    }
                 }
-                if tcp.write_all(&chunk).await.is_err() {
+                Ok(None) => break,
+                Err(e) => {
+                    log(&format!(
+                        "{what}: a bad frame from the other side ({e}), closed"
+                    ));
                     break;
                 }
-                raw += n;
-            }
-            Ok(None) => break,
-            Err(e) => {
-                log(&format!(
-                    "{what}: a bad frame from the other side ({e}), closed"
-                ));
-                break;
             }
         }
-    }
-    let _ = tcp.shutdown().await;
+    };
+    let raw = deliver(read, rx, &mut tcp, delay).await;
     (unpacker.wire, raw)
 }
 

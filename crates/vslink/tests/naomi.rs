@@ -469,6 +469,94 @@ fn a_second_guest_on_a_used_seat_is_refused() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The test delay adds delay only: a one-way stream of 4 KB every 1/60 s arrives whole, in order, about one delay
+/// after it was sent. The sender closes while the last delay's worth of chunks is still held: all of them arrive.
+#[test]
+fn a_delayed_stream_keeps_its_rate_and_loses_nothing_at_close() {
+    const CHUNKS: u32 = 120;
+    const CHUNK: usize = 4096;
+    // each side holds its chunks this long, so both copy directions of the tunnel are on the path
+    const SIDE: Duration = Duration::from_millis(400);
+    let _lock = lock_fixed_ports();
+    let dir = temp_dir("delay");
+    let relay = relay();
+    let host_server = Ipv4Addr::new(127, 0, 0, 2);
+    let sink = TcpListener::bind(SocketAddrV4::new(host_server, 59101)).unwrap();
+    let sink = thread::spawn(move || {
+        let (mut c, _) = sink.accept().unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let (mut got, mut first, mut b) = (Vec::new(), None, [0u8; CHUNK]);
+        loop {
+            match c.read(&mut b).expect("sink read") {
+                0 => return (got, first.expect("no byte arrived"), Instant::now()),
+                n => {
+                    first.get_or_insert_with(Instant::now);
+                    got.extend_from_slice(&b[..n]);
+                }
+            }
+        }
+    });
+
+    let (host_log, host_lines) = logger("host");
+    let mut cfg = config(
+        &relay,
+        Role::Host,
+        dir.join("host.key"),
+        host_log,
+        host_server,
+        Ipv4Addr::LOCALHOST,
+    );
+    cfg.delay = SIDE;
+    let host = naomi::spawn(cfg).unwrap();
+    let (join_log, _join_lines) = logger("join");
+    let role = Role::Join {
+        host: host.id,
+        seat: 1,
+    };
+    let mut cfg = config(
+        &relay,
+        role,
+        dir.join("join.key"),
+        join_log,
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::LOCALHOST,
+    );
+    cfg.delay = SIDE;
+    let join = naomi::spawn(cfg).unwrap();
+    wait_logged(
+        &host_lines,
+        &format!("guest {} -> 127.0.0.11", naomi::id_text(&join.id)),
+    );
+
+    let mut c = TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 59101)).unwrap();
+    c.set_write_timeout(Some(Duration::from_secs(30))).unwrap();
+    let mut sent = Vec::new();
+    let start = Instant::now();
+    for i in 0..CHUNKS {
+        let due = start + Duration::from_secs(1) * i / 60;
+        thread::sleep(due.saturating_duration_since(Instant::now()));
+        let chunk: Vec<u8> = i.to_le_bytes().into_iter().cycle().take(CHUNK).collect();
+        c.write_all(&chunk).unwrap();
+        sent.extend(chunk);
+    }
+    let send_time = start.elapsed();
+    drop(c);
+
+    let (got, first, end) = sink.join().unwrap();
+    assert_eq!(got.len(), sent.len(), "bytes lost");
+    assert!(got == sent, "bytes out of order");
+    let (first, total) = (first - start, end - start);
+    eprintln!("sent in {send_time:?}, first byte after {first:?}, all after {total:?}");
+    assert!(first >= SIDE * 2, "first byte after {first:?}");
+    assert!(
+        total < send_time + SIDE * 2 + Duration::from_secs(3),
+        "sent in {send_time:?}, arrived in {total:?}"
+    );
+
+    drop((join, host));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `wccf0506-link id --key FILE` makes the key when missing, prints the same id as [`naomi::own_id`] on one stdout
 /// line and exits 0.
 #[test]
