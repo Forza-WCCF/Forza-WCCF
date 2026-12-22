@@ -803,6 +803,287 @@ fn a_tunnel_desk_holds_no_rooms() {
     );
 }
 
+/// A 2005-06 room made by `host`: id, code, host ticket (seat 0).
+fn room_0506(a: SocketAddr, host: &str, max: u8, public: bool) -> (String, String, String) {
+    match lobby::create_0506(a, host, max, public, "").unwrap() {
+        Created::Room {
+            id,
+            code,
+            ticket,
+            seat: 0,
+        } => (id, code, ticket),
+        r => panic!("{r:?}"),
+    }
+}
+
+/// A 2005-06 room on a real loopback desk: seat 0 host, guests 1..=MAX, listed in `LOBBY 2005-06` with MAX, joined
+/// by id (public) and by code; `SHOP` swaps tunnel ids; `HEARTBEAT`, `RELEASE` and `CLOSE` work as for arcades.
+#[test]
+fn rooms_0506_create_list_join_by_id_and_code() {
+    use forza::online::lobby::Peers;
+    let d = desk(|c| c.vs = None);
+    let a = d.addr();
+    let (host_id, g1, g2) = (tunnel_id(1), tunnel_id(2), tunnel_id(3));
+    assert_eq!(say(a, "CREATE 0506 1.2.3.4 4 public"), "ERR id");
+    assert_eq!(
+        say(a, &format!("CREATE 0506 {} 0 public", tunnel_id(9))),
+        "ERR max"
+    );
+    assert_eq!(
+        say(a, &format!("CREATE 0506 {} 9 public", tunnel_id(9))),
+        "ERR max"
+    );
+    let (id, code, host_t) = match lobby::create_0506(a, &host_id, 2, true, " Sala 0506 ").unwrap()
+    {
+        Created::Room {
+            id,
+            code,
+            ticket,
+            seat: 0,
+        } => (id, code, ticket),
+        r => panic!("{r:?}"),
+    };
+    assert_eq!(code.len(), 8);
+    let row = |l: &Lobby| l.arcades.iter().find(|r| r.id == id).cloned();
+    let l = lobby::fetch_0506(a).unwrap();
+    assert_eq!(l.edition, "2005-06");
+    let r = row(&l).expect("listed in LOBBY 2005-06");
+    assert_eq!(
+        (r.name.as_str(), r.seats, r.max, r.state, r.room),
+        ("Sala 0506", 0, 2, lobby::State::Open, true)
+    );
+    // by the listed id, seat 1; by code (any case), seat 2; then full: MAX guest seats only
+    let t1 = match lobby::join_0506(a, &id, None).unwrap() {
+        Reserved::Ticket { ticket, seat: 1 } => ticket,
+        r => panic!("{r:?}"),
+    };
+    let t2 = match lobby::join_0506(a, &code.to_lowercase(), None).unwrap() {
+        Reserved::Ticket { ticket, seat: 2 } => ticket,
+        r => panic!("{r:?}"),
+    };
+    assert_eq!(lobby::join_0506(a, &id, None).unwrap(), Reserved::Full);
+    assert_eq!(
+        lobby::join_0506(a, &code, Some(2)).unwrap(),
+        Reserved::Taken
+    );
+    assert_eq!(
+        lobby::join_0506(a, &code, Some(3)).unwrap(),
+        Reserved::Taken
+    );
+    let l = lobby::fetch_0506(a).unwrap();
+    assert_eq!(row(&l).unwrap().seats, 2);
+    // `SHOP`: a guest gets the host's tunnel id and tells its own; the host's ticket gets the guests' ids
+    assert_eq!(
+        lobby::arcade_peers(a, &host_t, None).unwrap(),
+        Some(Peers::Guests(vec![]))
+    );
+    assert_eq!(
+        lobby::arcade_peers(a, &t1, Some(&g1)).unwrap(),
+        Some(Peers::Host(host_id.clone()))
+    );
+    assert_eq!(
+        lobby::arcade_peers(a, &t2, Some(&g2)).unwrap(),
+        Some(Peers::Host(host_id.clone()))
+    );
+    assert_eq!(
+        lobby::arcade_peers(a, &host_t, None).unwrap(),
+        Some(Peers::Guests(vec![g1.clone(), g2.clone()]))
+    );
+    // `HEARTBEAT`, `CLOSE` (a guest leaves its seat; the host closes the room) and `RELEASE` unchanged
+    assert!(lobby::heartbeat(a, &t1).unwrap());
+    assert!(lobby::close(a, &id, &t2).unwrap());
+    assert_eq!(
+        lobby::arcade_peers(a, &host_t, None).unwrap(),
+        Some(Peers::Guests(vec![g1]))
+    );
+    assert!(lobby::release(a, &t1).unwrap());
+    assert_eq!(row(&lobby::fetch_0506(a).unwrap()).unwrap().seats, 0);
+    assert!(lobby::close(a, &id, &host_t).unwrap());
+    assert_eq!(lobby::join_0506(a, &code, None).unwrap(), Reserved::Closed);
+}
+
+/// A private 2005-06 room is not listed and its id joins nothing; its code is the only way in.
+#[test]
+fn rooms_0506_private_joins_by_code_only() {
+    let d = desk(|c| c.vs = None);
+    let a = d.addr();
+    let (id, code, _host_t) = room_0506(a, &tunnel_id(1), 4, false);
+    let l = lobby::fetch_0506(a).unwrap();
+    assert!(l.arcades.iter().all(|r| r.id != id), "private: not listed");
+    assert_eq!(lobby::join_0506(a, &id, None).unwrap(), Reserved::Closed);
+    assert!(matches!(
+        lobby::join_0506(a, &code, None).unwrap(),
+        Reserved::Ticket { seat: 1, .. }
+    ));
+}
+
+/// A guest ticket of a 2005-06 room that sends no `HEARTBEAT` frees its seat when its lease ends, the room living
+/// on the host's beats.
+#[test]
+fn a_0506_ticket_without_heartbeat_frees_its_seat() {
+    let d = desk(|c| {
+        c.vs = None;
+        c.reserve_lease = Duration::from_millis(500);
+    });
+    let a = d.addr();
+    let (id, _code, host_t) = room_0506(a, &tunnel_id(1), 1, true);
+    let guest_t = match lobby::join_0506(a, &id, None).unwrap() {
+        Reserved::Ticket { ticket, seat: 1 } => ticket,
+        r => panic!("{r:?}"),
+    };
+    assert_eq!(lobby::join_0506(a, &id, None).unwrap(), Reserved::Full);
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(lobby::heartbeat(a, &host_t).unwrap());
+    }
+    assert_eq!(lobby::heartbeat(a, &guest_t), Ok(false));
+    assert!(matches!(
+        lobby::join_0506(a, &id, None).unwrap(),
+        Reserved::Ticket { seat: 1, .. }
+    ));
+}
+
+/// The two room kinds never join or list through each other's words: `LOBBY 2017-18` lists no 2005-06 room,
+/// `LOBBY 2005-06` lists only public 2005-06 rooms (never the desk's own arcade or VS rooms), `JOIN` answers
+/// `CLOSED` for a 2005-06 room and `JOIN 0506` for a 2017-18 one; `CLOSE` works on both.
+#[test]
+fn rooms_0506_and_arcade_rooms_stay_apart() {
+    let d = desk(|c| {
+        c.vs = None;
+        c.arcade_rooms_per_address = 4;
+    });
+    let a = d.addr();
+    let (arc_id, arc_code, arc_t) = arcade_room(a, &tunnel_id(1), true);
+    let (n_id, n_code, n_t) = room_0506(a, &tunnel_id(2), 4, true);
+    let l = lobby::fetch(a, "2017-18").unwrap();
+    assert!(l.arcades.iter().any(|r| r.id == arc_id));
+    assert!(
+        l.arcades.iter().all(|r| r.id != n_id),
+        "LOBBY 2017-18 lists no 2005-06 room"
+    );
+    let l = lobby::fetch_0506(a).unwrap();
+    assert_eq!(l.edition, "2005-06");
+    assert_eq!(
+        l.arcades.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        [n_id.as_str()],
+        "LOBBY 2005-06 lists only the public 2005-06 room"
+    );
+    assert!(l.arcades.iter().all(|r| r.room && r.max == 4));
+    assert!(l.vs.is_empty());
+    // the old JOIN answers CLOSED for a 2005-06 room, by code and by id
+    assert_eq!(
+        lobby::join_arcade(a, &n_code, None).unwrap(),
+        Reserved::Closed
+    );
+    assert_eq!(
+        lobby::join_arcade(a, &n_id, None).unwrap(),
+        Reserved::Closed
+    );
+    // JOIN 0506 answers CLOSED for a 2017-18 room, by code and by id
+    assert_eq!(
+        lobby::join_0506(a, &arc_code, None).unwrap(),
+        Reserved::Closed
+    );
+    assert_eq!(
+        lobby::join_0506(a, &arc_id, None).unwrap(),
+        Reserved::Closed
+    );
+    // each kind joins its own room
+    assert!(matches!(
+        lobby::join_arcade(a, &arc_code, None).unwrap(),
+        Reserved::Ticket { seat: 2, .. }
+    ));
+    assert!(matches!(
+        lobby::join_0506(a, &n_code, None).unwrap(),
+        Reserved::Ticket { seat: 1, .. }
+    ));
+    assert!(lobby::close(a, &n_id, &n_t).unwrap());
+    assert!(lobby::close(a, &arc_id, &arc_t).unwrap());
+}
+
+/// The per-address room cap, the desk-wide room cap and the wrong-code budget count both kinds together.
+#[test]
+fn rooms_0506_and_arcade_rooms_share_caps_and_limits() {
+    // per-address room cap: one of each fills it
+    let d = desk(|c| {
+        c.vs = None;
+        c.arcade_rooms_per_address = 2;
+        c.max_rooms = 10;
+    });
+    let a = d.addr();
+    arcade_room(a, &tunnel_id(1), false);
+    let (n_id, _code, n_t) = room_0506(a, &tunnel_id(2), 2, false);
+    assert_eq!(
+        lobby::create_arcade(a, &tunnel_id(3), None, false, "").unwrap(),
+        Created::Full
+    );
+    assert_eq!(
+        lobby::create_0506(a, &tunnel_id(3), 2, false, "").unwrap(),
+        Created::Full
+    );
+    assert!(lobby::close(a, &n_id, &n_t).unwrap());
+    assert!(matches!(
+        lobby::create_0506(a, &tunnel_id(3), 2, false, "").unwrap(),
+        Created::Room { seat: 0, .. }
+    ));
+    // desk-wide room cap: one of each fills it
+    let d = desk(|c| {
+        c.vs = None;
+        c.arcade_rooms_per_address = 10;
+        c.max_rooms = 2;
+    });
+    let a = d.addr();
+    arcade_room(a, &tunnel_id(1), false);
+    let (n_id, _code, n_t) = room_0506(a, &tunnel_id(2), 2, false);
+    assert_eq!(
+        lobby::create_0506(a, &tunnel_id(3), 2, false, "").unwrap(),
+        Created::Full
+    );
+    assert_eq!(
+        lobby::create_arcade(a, &tunnel_id(3), None, false, "").unwrap(),
+        Created::Full
+    );
+    assert!(lobby::close(a, &n_id, &n_t).unwrap());
+    assert!(matches!(
+        lobby::create_arcade(a, &tunnel_id(3), None, false, "").unwrap(),
+        Created::Room { seat: 1, .. }
+    ));
+    // wrong JOIN codes share one per-address budget across the two kinds
+    let d = desk(|c| {
+        c.vs = None;
+        c.join_fail_per_address = 1;
+        c.join_fail_address_window = Duration::from_millis(500);
+    });
+    let a = d.addr();
+    let (_, code, _) = arcade_room(a, &tunnel_id(1), false);
+    assert_eq!(say(a, "JOIN 0506 AAAAAAAA"), "CLOSED");
+    assert_eq!(say(a, &format!("JOIN {code}")), "ERR slow");
+}
+
+/// A 2010-11 desk knows no 2005-06 rooms: the new words are unknown and no room is made.
+#[test]
+fn no_2005_06_rooms_on_2010_11() {
+    let d = desk(|c| {
+        c.edition = Edition::E1011;
+        c.vs = None;
+    });
+    let a = d.addr();
+    for w in [
+        format!("CREATE 0506 {} 4 public", tunnel_id(1)),
+        "JOIN 0506 K7QMZDRX".into(),
+        "JOIN 0506 K7QMZDRX 1".into(),
+    ] {
+        let got = say(a, &w);
+        assert!(got.starts_with("ERR"), "{w}: {got}");
+    }
+    assert_eq!(say(a, "LOBBY 2005-06"), "ERR edition");
+    assert_eq!(
+        lobby::fetch(a, "2010-11").unwrap().arcades.len(),
+        1,
+        "only its own arcade"
+    );
+}
+
 /// A 2010-11 desk knows no arcade rooms.
 #[test]
 fn no_arcade_rooms_on_2010_11() {

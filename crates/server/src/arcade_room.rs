@@ -5,6 +5,9 @@
 //! the other's id from the room alone. `LOBBY` lists only `public` rooms, as an arcade row with x/8 and never the code;
 //! `JOIN` of a public row's id seats a guest too (the host chose to list it), a private room's id joins nothing.
 //! A server that hosts an arcade and plays no game (forza-arcade, `CREATE seatless`) takes no room seat: guests 1-8.
+//! WCCF 2005-06 rooms (`CREATE 0506 ID MAX public|private`, [`Kind::Wccf0506`]) share the same store, codes, caps and
+//! `SHOP` / `HEARTBEAT` / `RELEASE` / `CLOSE`; their host takes no seat and guests get 1..=MAX. `JOIN` and `listed`
+//! take a [`Kind`], so a 2017-18 room and a 2005-06 room never join or list through each other's words.
 //! Sans-IO: the desk passes the clock, the random ids and tickets in.
 
 pub use forza::online::lobby::Peers;
@@ -12,8 +15,16 @@ use forza::online::lobby::{Arcade, Reserved, State as ArcadeState};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-/// Seats in an arcade room: the host on 1, guests on 2-8; a seatless host on 0, guests on 1-8.
+/// Guest seats in an arcade room: the host on 1, guests on 2-8; a seatless host on 0, guests on 1-8.
 const SEATS: std::ops::RangeInclusive<u8> = 1..=8;
+
+/// Which game's room: a 2017-18 arcade room or a WCCF 2005-06 room. The two never join or list through each
+/// other's words; their caps, codes and tickets live in the same store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Arcade,
+    Wccf0506,
+}
 /// A room's code: this many of the desk's code letters (31^8, about 2^39.6, against `JOIN`'s budgets).
 pub const CODE_LEN: usize = 8;
 /// Room secrets whose last code the desk keeps for their next `CREATE shop`, in all and per creator's address. Full:
@@ -74,6 +85,10 @@ struct Room {
     by: String,
     /// The hash of the host's room secret: only that secret replaces the room ([`ArcadeRooms::replace_stale`])
     secret: Option<SecretHash>,
+    /// Which game's room
+    kind: Kind,
+    /// Most seats guests may take: seat numbers 1..=max (8 for arcade rooms; the host's MAX for 2005-06)
+    max: u8,
     /// Listed in `LOBBY` (without its code)
     public: bool,
     /// Its name in `LOBBY`, from `CREATE shop` ([`forza::online::lobby::arcade_name`]); empty: the desk's default
@@ -193,9 +208,9 @@ impl ArcadeRooms {
         self.rooms.iter().filter(|r| r.by == by).count()
     }
 
-    /// A new room with its host on seat 1, or on none when `seatless` (`host_id` checked by the caller with
-    /// [`valid_id`], `name` already [`forza::online::lobby::arcade_name`]); its code kept for `secret`'s next room,
-    /// when there is space.
+    /// A new room with its host on seat 1 (or 0 when `seatless`, or for a 2005-06 room), guests on 1..=max
+    /// (`host_id` checked by the caller with [`valid_id`], `name` already
+    /// [`forza::online::lobby::arcade_name`]); its code kept for `secret`'s next room, when there is space.
     #[allow(clippy::too_many_arguments)]
     pub fn create(
         &mut self,
@@ -209,6 +224,8 @@ impl ArcadeRooms {
         ticket: String,
         end: Instant,
         seatless: bool,
+        kind: Kind,
+        max: u8,
     ) {
         if let Some(secret) = secret {
             let until = end + KEPT_FOR;
@@ -230,6 +247,8 @@ impl ArcadeRooms {
             code,
             by: by.to_owned(),
             secret,
+            kind,
+            max,
             public,
             name,
             seats: vec![Sitter {
@@ -241,19 +260,30 @@ impl ArcadeRooms {
         });
     }
 
-    /// `JOIN CODE|ID [n]`: the lowest free guest seat (or n) of the room with that code, or of the public room with
-    /// that id (any case), `FULL`, `TAKEN`, or `CLOSED` (no such code or public id).
-    pub fn join(&mut self, code: &str, seat: Option<u8>, ticket: String, end: Instant) -> Reserved {
+    /// `JOIN [0506] CODE|ID [n]`: the lowest free guest seat (or n) of the `kind` room with that code, or of the
+    /// public `kind` room with that id (any case), `FULL`, `TAKEN`, or `CLOSED` (no such code or public id). Seats
+    /// are 1..=max; another kind's room counts as no room at all.
+    pub fn join(
+        &mut self,
+        kind: Kind,
+        code: &str,
+        seat: Option<u8>,
+        ticket: String,
+        end: Instant,
+    ) -> Reserved {
         let Some(r) = self.rooms.iter_mut().find(|r| {
-            r.code.eq_ignore_ascii_case(code) || (r.public && r.id.eq_ignore_ascii_case(code))
+            r.kind == kind
+                && (r.code.eq_ignore_ascii_case(code)
+                    || (r.public && r.id.eq_ignore_ascii_case(code)))
         }) else {
             return Reserved::Closed;
         };
         let busy = |n: u8| r.seats.iter().any(|s| s.seat == n);
+        let mut free = *SEATS.start()..=r.max;
         let n = match seat {
-            Some(n) if !SEATS.contains(&n) || busy(n) => return Reserved::Taken,
+            Some(n) if !free.contains(&n) || busy(n) => return Reserved::Taken,
             Some(n) => n,
-            None => match SEATS.clone().find(|n| !busy(*n)) {
+            None => match free.find(|n| !busy(*n)) {
                 Some(n) => n,
                 None => return Reserved::Full,
             },
@@ -346,11 +376,11 @@ impl ArcadeRooms {
         closed
     }
 
-    /// The public rooms as lobby rows: id (which `JOIN` takes), seats taken of 8. Never the code.
-    pub fn listed(&self) -> Vec<Arcade> {
+    /// The public `kind` rooms as lobby rows: id (which `JOIN [0506]` takes), seats taken of `max`. Never the code.
+    pub fn listed(&self, kind: Kind) -> Vec<Arcade> {
         self.rooms
             .iter()
-            .filter(|r| r.public)
+            .filter(|r| r.public && r.kind == kind)
             .map(|r| {
                 let seats = r.seats.iter().filter(|s| s.seat != 0).count() as u8;
                 Arcade {
@@ -361,8 +391,8 @@ impl ArcadeRooms {
                         r.name.clone()
                     },
                     seats,
-                    max: 8,
-                    state: if seats >= 8 {
+                    max: r.max,
+                    state: if seats >= r.max {
                         ArcadeState::Full
                     } else {
                         ArcadeState::Open
@@ -416,6 +446,8 @@ mod tests {
             "th".into(),
             now + Duration::from_secs(60),
             false,
+            Kind::Arcade,
+            8,
         );
         (r, now, host)
     }
@@ -434,6 +466,8 @@ mod tests {
             t,
             now + Duration::from_secs(60),
             false,
+            Kind::Arcade,
+            8,
         );
     }
 
@@ -461,21 +495,24 @@ mod tests {
         for n in 2..=8u8 {
             let code = if n % 2 == 0 { "K7QMZDRX" } else { "k7qmzdrx" };
             assert_eq!(
-                r.join(code, None, format!("t{n}"), end),
+                r.join(Kind::Arcade, code, None, format!("t{n}"), end),
                 Reserved::Ticket {
                     ticket: format!("t{n}"),
                     seat: n
                 }
             );
         }
-        assert_eq!(r.join("K7QMZDRX", None, "t9".into(), end), Reserved::Full);
         assert_eq!(
-            r.join("K7QMZDRX", Some(1), "x".into(), end),
+            r.join(Kind::Arcade, "K7QMZDRX", None, "t9".into(), end),
+            Reserved::Full
+        );
+        assert_eq!(
+            r.join(Kind::Arcade, "K7QMZDRX", Some(1), "x".into(), end),
             Reserved::Taken,
             "the host's seat"
         );
         assert_eq!(
-            r.join("K7QMZDRY", None, "x".into(), end),
+            r.join(Kind::Arcade, "K7QMZDRY", None, "x".into(), end),
             Reserved::Closed,
             "no such code"
         );
@@ -489,15 +526,69 @@ mod tests {
     #[test]
     fn a_players_arcade_counts_its_host() {
         let (mut r, now, _) = room(true);
-        assert_eq!(r.listed()[0].seats, 1);
+        assert_eq!(r.listed(Kind::Arcade)[0].seats, 1);
         let end = now + Duration::from_secs(60);
         for n in 2..=8u8 {
-            r.join("K7QMZDRX", None, format!("t{n}"), end);
+            r.join(Kind::Arcade, "K7QMZDRX", None, format!("t{n}"), end);
         }
         assert_eq!(
-            (r.listed()[0].seats, r.listed()[0].state),
+            (
+                r.listed(Kind::Arcade)[0].seats,
+                r.listed(Kind::Arcade)[0].state
+            ),
             (8, ArcadeState::Full)
         );
+    }
+
+    /// A 2005-06 room (host on 0, guests 1..=max) lives beside the arcade rooms: only its own kind joins or lists it.
+    #[test]
+    fn rooms_0506_keep_their_own_kind() {
+        let now = Instant::now();
+        let end = now + Duration::from_secs(60);
+        let mut r = ArcadeRooms::default();
+        r.create(
+            "r1".into(),
+            "K7QMZDRX".into(),
+            &key(1),
+            "10.0.0.1",
+            None,
+            true,
+            "Sala".into(),
+            "th".into(),
+            end,
+            true,
+            Kind::Wccf0506,
+            2,
+        );
+        assert!(r.listed(Kind::Arcade).is_empty());
+        let row = &r.listed(Kind::Wccf0506)[0];
+        assert_eq!((row.seats, row.max), (0, 2));
+        assert_eq!(
+            r.join(Kind::Arcade, "K7QMZDRX", None, "tx".into(), end),
+            Reserved::Closed
+        );
+        assert_eq!(
+            r.join(Kind::Arcade, "r1", None, "tx".into(), end),
+            Reserved::Closed
+        );
+        assert!(matches!(
+            r.join(Kind::Wccf0506, "r1", None, "t1".into(), end),
+            Reserved::Ticket { seat: 1, .. }
+        ));
+        assert!(matches!(
+            r.join(Kind::Wccf0506, "K7QMZDRX", None, "t2".into(), end),
+            Reserved::Ticket { seat: 2, .. }
+        ));
+        assert_eq!(
+            r.join(Kind::Wccf0506, "K7QMZDRX", None, "t3".into(), end),
+            Reserved::Full
+        );
+        assert_eq!(
+            r.join(Kind::Wccf0506, "K7QMZDRX", Some(3), "t3".into(), end),
+            Reserved::Taken
+        );
+        let row = &r.listed(Kind::Wccf0506)[0];
+        assert_eq!((row.seats, row.max, row.state), (2, 2, ArcadeState::Full));
     }
 
     /// A server-run arcade (forza-arcade) plays no game: its host takes no seat, so 8 guests fit on seats 1-8.
@@ -517,12 +608,20 @@ mod tests {
             "th".into(),
             end,
             true,
+            Kind::Arcade,
+            8,
         );
-        let row = |r: &ArcadeRooms| (r.listed()[0].seats, r.listed()[0].max, r.listed()[0].state);
+        let row = |r: &ArcadeRooms| {
+            (
+                r.listed(Kind::Arcade)[0].seats,
+                r.listed(Kind::Arcade)[0].max,
+                r.listed(Kind::Arcade)[0].state,
+            )
+        };
         assert_eq!(row(&r), (0, 8, ArcadeState::Open), "empty: 0/8");
         for n in 1..=8u8 {
             assert_eq!(
-                r.join("r1", None, format!("t{n}"), end),
+                r.join(Kind::Arcade, "r1", None, format!("t{n}"), end),
                 Reserved::Ticket {
                     ticket: format!("t{n}"),
                     seat: n
@@ -531,7 +630,7 @@ mod tests {
         }
         assert_eq!(row(&r), (8, 8, ArcadeState::Full));
         assert_eq!(
-            r.join("r1", None, "t9".into(), end),
+            r.join(Kind::Arcade, "r1", None, "t9".into(), end),
             Reserved::Full,
             "a 9th"
         );
@@ -542,7 +641,7 @@ mod tests {
         assert_eq!(r.leave(None, "t1"), Some(None), "a guest leaves seat 1");
         assert_eq!(row(&r).0, 7);
         assert_eq!(
-            r.join("r1", Some(1), "t1b".into(), end),
+            r.join(Kind::Arcade, "r1", Some(1), "t1b".into(), end),
             Reserved::Ticket {
                 ticket: "t1b".into(),
                 seat: 1
@@ -561,7 +660,13 @@ mod tests {
     fn the_room_swaps_tunnel_ids() {
         let (mut r, now, host) = room(false);
         let guest = key(2);
-        r.join("K7QMZDRX", None, "tg".into(), now + Duration::from_secs(60));
+        r.join(
+            Kind::Arcade,
+            "K7QMZDRX",
+            None,
+            "tg".into(),
+            now + Duration::from_secs(60),
+        );
         assert_eq!(
             r.peers("th", None),
             Some(Peers::Guests(vec![])),
@@ -585,7 +690,13 @@ mod tests {
     #[test]
     fn leases_and_leaving() {
         let (mut r, now, _) = room(false);
-        r.join("K7QMZDRX", None, "tg".into(), now + Duration::from_secs(10));
+        r.join(
+            Kind::Arcade,
+            "K7QMZDRX",
+            None,
+            "tg".into(),
+            now + Duration::from_secs(10),
+        );
         assert!(r.heartbeat("tg", now + Duration::from_secs(120)));
         assert!(r.expire(now + Duration::from_secs(30)).is_empty());
         assert_eq!(r.rooms[0].seats.len(), 2, "the guest's lease was extended");
@@ -597,7 +708,13 @@ mod tests {
         assert!(r.is_empty());
 
         let (mut r, now, _) = room(false);
-        r.join("K7QMZDRX", None, "tg".into(), now + Duration::from_secs(60));
+        r.join(
+            Kind::Arcade,
+            "K7QMZDRX",
+            None,
+            "tg".into(),
+            now + Duration::from_secs(60),
+        );
         assert_eq!(r.leave(None, "tg"), Some(None), "a guest leaves its seat");
         assert_eq!(
             r.leave(Some("other"), "th"),
@@ -722,13 +839,22 @@ mod tests {
     #[test]
     fn lobby_rows_show_no_secret() {
         let (mut r, now, _) = room(false);
-        assert!(r.listed().is_empty(), "private by default");
+        assert!(r.listed(Kind::Arcade).is_empty(), "private by default");
         let end = now + Duration::from_secs(60);
-        assert_eq!(r.join("r1", None, "tx".into(), end), Reserved::Closed);
+        assert_eq!(
+            r.join(Kind::Arcade, "r1", None, "tx".into(), end),
+            Reserved::Closed
+        );
         let (mut r, now, host) = room(true);
-        r.join("K7QMZDRX", None, "tg".into(), now + Duration::from_secs(60));
+        r.join(
+            Kind::Arcade,
+            "K7QMZDRX",
+            None,
+            "tg".into(),
+            now + Duration::from_secs(60),
+        );
         r.peers("tg", Some(&key(2)));
-        let json = serde_json::to_string(&r.listed()).unwrap();
+        let json = serde_json::to_string(&r.listed(Kind::Arcade)).unwrap();
         for secret in [
             host.as_str(),
             key(2).as_str(),
@@ -753,8 +879,8 @@ mod tests {
         assert_eq!(ArcadeRooms::default().seated(own), (0, 0), "empty desk");
         let (mut r, now, _) = room(false);
         let end = now + Duration::from_secs(60);
-        r.join("K7QMZDRX", None, "tg".into(), end);
-        assert!(r.listed().is_empty());
+        r.join(Kind::Arcade, "K7QMZDRX", None, "tg".into(), end);
+        assert!(r.listed(Kind::Arcade).is_empty());
         assert_eq!(r.seated(own), (2, 0), "a private room's host and guest");
         // the real cup (forza-arcade) is seatless; a player's spoof under its name is not
         let cup = |r: &mut ArcadeRooms, code: &str, by: &str, seatless: bool| {
@@ -769,11 +895,13 @@ mod tests {
                 format!("t{code}"),
                 end,
                 seatless,
+                Kind::Arcade,
+                8,
             );
         };
         cup(&mut r, "CUPCUPCU", "127.0.0.1", true);
         assert_eq!(r.seated(own), (2, 0), "the cup's host seat is no player");
-        r.join("CUPCUPCU", None, "tc".into(), end);
+        r.join(Kind::Arcade, "CUPCUPCU", None, "tc".into(), end);
         assert_eq!(r.seated(own), (2, 1), "a cup guest is");
         cup(&mut r, "SPOOFSPO", "10.0.0.9", false);
         assert_eq!(r.seated(own), (3, 1), "a player's room named as the cup");
