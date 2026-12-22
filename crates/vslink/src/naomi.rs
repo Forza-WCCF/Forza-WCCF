@@ -31,7 +31,7 @@ use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMap, RelayMode};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -51,6 +51,8 @@ pub const FORWARD_PORTS: [u16; 13] = [
 pub const REVERSE_PORT: u16 = 10703;
 /// Guests a host serves at once: seats 1-8, the first eight loopback addresses 127.0.0.11-18.
 pub const MAX_GUESTS: usize = 8;
+/// Host: guests checked against the room at once; more at the door are refused without a check.
+const MAX_ADMITTING: usize = MAX_GUESTS * 2;
 /// The header a guest sends for a forward stream; `u16` little-endian.
 pub const HEADER_LEN: usize = 2;
 /// Host: the close code for a seat already in use; the guest reads the reason `seat in use`.
@@ -59,6 +61,10 @@ const CLOSE_SEAT_IN_USE: u8 = 1;
 const CLOSE_BAD_HANDSHAKE: u8 = 2;
 /// Host: the close code when its listener on the guest's address:10703 cannot bind.
 const CLOSE_NO_LISTENER: u8 = 3;
+/// Host: the close code for a guest its room does not name; the guest reads the reason `not_in_room`.
+pub const CLOSE_NOT_IN_ROOM: u8 = 4;
+/// Host: the close code when its room's guest list did not come back; the guest reads `lobby_unreachable`.
+pub const CLOSE_NO_ANSWER: u8 = 5;
 /// Host's answer on the handshake stream once the seat is admitted.
 const HANDSHAKE_ACK: u8 = 1;
 /// Streams a guest may hold open in one direction at once (the game uses a handful; reconnects add).
@@ -92,6 +98,20 @@ pub enum SeatEvent {
 /// Host callback for [`SeatEvent`]; the CLI with `--game` prints these as JSON lines.
 pub type SeatHook = Arc<dyn Fn(SeatEvent) + Send + Sync>;
 
+/// Host: whether a guest's EndpointId may come in (a room's guest list, `vslink::room::HostRoom::admit`). It may
+/// block (it runs off the network threads); None lets in anyone who knows the host's id.
+pub type Admit = Arc<dyn Fn(&EndpointId) -> Verdict + Send + Sync>;
+
+/// What an [`Admit`] rule says of a guest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    In,
+    /// Definitely not in the room (or the room is gone): closed with [`CLOSE_NOT_IN_ROOM`].
+    NotInRoom,
+    /// No answer from the desk to go by: closed with [`CLOSE_NO_ANSWER`].
+    NoAnswer,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     /// The server tree's PC: guests dial this endpoint.
@@ -122,6 +142,8 @@ pub struct NaomiConfig {
     pub local: Ipv4Addr,
     /// Host: called when a guest takes a seat and when it leaves; None when nobody listens (plain CLI, tests).
     pub on_seat: Option<SeatHook>,
+    /// Host: who may come in ([`Admit`]); None lets in anyone who knows the host's id.
+    pub admit: Option<Admit>,
 }
 
 impl NaomiConfig {
@@ -138,6 +160,7 @@ impl NaomiConfig {
             server: Ipv4Addr::LOCALHOST,
             local: Ipv4Addr::LOCALHOST,
             on_seat: None,
+            admit: None,
         }
     }
 
@@ -171,6 +194,9 @@ struct Sh {
     usable: [bool; MAX_GUESTS],
     server: Ipv4Addr,
     on_seat: Option<SeatHook>,
+    admit: Option<Admit>,
+    /// Guests checked against the room at once; more at the door are refused without a check.
+    admitting: AtomicUsize,
 }
 
 /// Frees a host seat when the guest's handler ends.
@@ -360,6 +386,38 @@ impl Sh {
 
     async fn serve_guest(self: Arc<Self>, conn: Connection) {
         let who = id_text(conn.remote_id().as_bytes());
+        // the room first, so a stranger never holds a seat or a listener while it is checked
+        if let Some(admit) = self.admit.clone() {
+            if self.admitting.fetch_add(1, Ordering::Relaxed) >= MAX_ADMITTING {
+                self.admitting.fetch_sub(1, Ordering::Relaxed);
+                (self.log)(&format!(
+                    "guest {who}: {MAX_ADMITTING} at the door already, refused"
+                ));
+                conn.close(CLOSE_NO_ANSWER.into(), b"lobby_unreachable");
+                return;
+            }
+            let id = *conn.remote_id().as_bytes();
+            let verdict = match tokio::task::spawn_blocking(move || admit(&id)).await {
+                Ok(v) => v,
+                Err(_) => Verdict::NoAnswer,
+            };
+            self.admitting.fetch_sub(1, Ordering::Relaxed);
+            match verdict {
+                Verdict::In => {}
+                Verdict::NotInRoom => {
+                    (self.log)(&format!("guest {who} refused: not in the room"));
+                    conn.close(CLOSE_NOT_IN_ROOM.into(), b"not_in_room");
+                    return;
+                }
+                Verdict::NoAnswer => {
+                    (self.log)(&format!(
+                        "guest {who} refused: the room's guest list did not come back"
+                    ));
+                    conn.close(CLOSE_NO_ANSWER.into(), b"lobby_unreachable");
+                    return;
+                }
+            }
+        }
         // the seat handshake is the guest's first bi-stream: one byte, 1-8
         let (mut hw, mut hr) = match timeout(LINK_WAIT, conn.accept_bi()).await {
             Ok(Ok(x)) => x,
@@ -551,6 +609,22 @@ impl Sh {
     }
 }
 
+/// The host's refusal reason when it closed the connection: `the host refused seat N: <reason>` (the reason is
+/// `not_in_room`, `lobby_unreachable`, `seat in use`, ...); `fallback` when it did not close.
+async fn refusal(conn: &Connection, seat: u8, fallback: String) -> String {
+    let why = match conn.close_reason() {
+        Some(w) => Some(close_text(&w)),
+        None => match timeout(Duration::from_secs(2), conn.closed()).await {
+            Ok(w) => Some(close_text(&w)),
+            Err(_) => None,
+        },
+    };
+    match why {
+        Some(w) => format!("the host refused seat {seat}: {w}"),
+        None => fallback,
+    }
+}
+
 /// Host: a TCP connection to `dst` from a socket bound to `src` port 0 (no SO_REUSEADDR): the server tree sees the
 /// guest's own loopback address as the peer.
 async fn connect_from(src: Ipv4Addr, dst: SocketAddr) -> io::Result<TcpStream> {
@@ -597,7 +671,9 @@ impl Join {
     async fn handshake(conn: &Connection, seat: u8) -> Result<(), String> {
         let (mut qw, mut qr) = match timeout(LINK_WAIT, conn.open_bi()).await {
             Ok(Ok(x)) => x,
-            Ok(Err(e)) => return Err(format!("handshake stream: {e}")),
+            Ok(Err(e)) => {
+                return Err(refusal(conn, seat, format!("handshake stream: {e}")).await);
+            }
             Err(_) => {
                 return Err(format!(
                     "handshake stream: no answer in {} s",
@@ -613,16 +689,7 @@ impl Join {
         match timeout(LINK_WAIT, qr.read_exact(&mut ack)).await {
             Ok(Ok(_)) if ack[0] == HANDSHAKE_ACK => Ok(()),
             Ok(Ok(_)) => Err(format!("handshake: unexpected answer {}", ack[0])),
-            Ok(Err(e)) => {
-                let why = match conn.close_reason() {
-                    Some(w) => close_text(&w),
-                    None => match timeout(Duration::from_secs(2), conn.closed()).await {
-                        Ok(w) => close_text(&w),
-                        Err(_) => e.to_string(),
-                    },
-                };
-                Err(format!("the host refused seat {seat}: {why}"))
-            }
+            Ok(Err(e)) => Err(refusal(conn, seat, format!("handshake: {e}")).await),
             Err(_) => Err(format!("handshake: no answer in {} s", LINK_WAIT.as_secs())),
         }
     }
@@ -820,6 +887,8 @@ async fn start(cfg: NaomiConfig) -> io::Result<Started> {
         usable,
         server: cfg.server,
         on_seat,
+        admit: cfg.admit.clone(),
+        admitting: AtomicUsize::new(0),
     });
     let fallback = fallback_for(&cfg.relay);
     let only = format!(

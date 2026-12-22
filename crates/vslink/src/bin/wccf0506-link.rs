@@ -1,34 +1,44 @@
-//! wccf0506-link: the WCCF 2005-06 satellite tunnel over iroh, and the online game server's host/join setup for the
-//! Hub (`--game`).
+//! wccf0506-link: the WCCF 2005-06 satellite tunnel over iroh, the room list, and the online game server's host/join
+//! setup for the Hub (`--game`).
 //!
 //!     wccf0506-link id --key FILE
+//!     wccf0506-link rooms [--lobby HOST:PORT]
 //!     wccf0506-link host --key FILE [--relay-url URL]
 //!     wccf0506-link join --host ID --seat N --key FILE [--relay-url URL]
-//!     wccf0506-link host --game DIR --players N --key FILE [--relay-url URL]
-//!     wccf0506-link join --game DIR --host ID --seat N --key FILE [--relay-url URL]
+//!     wccf0506-link host --game DIR --players N --key FILE [--name NAME] [--private] [--lobby HOST:PORT] [--relay-url URL] [--relay-ca FILE]
+//!     wccf0506-link join --game DIR (--room ID | --code CODE) --key FILE [--lobby HOST:PORT] [--relay-url URL] [--relay-ca FILE]
+//!     wccf0506-link join --game DIR --host ID --seat N --key FILE [--relay-url URL] [--relay-ca FILE]
 //!
 //! `id` prints the endpoint id of a key (making the key if missing). Without `--game`, `host` runs the server tree's
 //! side and prints its endpoint id once, `join` runs the satellite's side for seat 1-8 and binds the game ports on
 //! this PC's loopback; both log to `wccf0506-link.log` beside the key, wait for a stop signal and never read stdin.
+//! `--host ID --seat N` with `--game` only works against a host that runs without a room (no `--room`/`--code`).
+//! `rooms` prints the public 2005-06 rooms on the lobby (default [`room::DEFAULT_LOBBY`]) as one JSON line.
 //!
 //! With `--game`, stdout is one JSON object per line and closing stdin stops everything the program started:
 //!
-//!     host: makes DIR\online\server\ from DIR\wccf\, starts the tunnel and `wccfd.exe start` (hidden, in a
-//!           kill-on-close job with control.exe and match.exe), writes DIR\data\wccf420e.zip.eeprom when missing, and
-//!           prints `{"event":"ready","node":10,"server":"127.0.0.1"}` once control.exe listens on 59101 (60 s limit).
-//!     join: writes the EEPROM when missing, starts the tunnel, prints
-//!           `{"event":"ready","node":11,"server":"127.0.0.1"}` (node 10 + seat); starts no server.
+//!     host: makes DIR\online\server\ from DIR\wccf\, starts `wccfd.exe start` (hidden, in a kill-on-close job with
+//!           control.exe and match.exe), writes DIR\data\wccf420e.zip.eeprom when missing, makes a 2005-06 room at the
+//!           lobby once control.exe listens on 59101 (`CREATE 0506`, MAX = players - 1, public unless `--private`;
+//!           the tunnel admits only the guests the room names), starts the tunnel, and prints
+//!           `{"event":"ready","node":10,"server":"127.0.0.1","room":"..","code":".."}`.
+//!     join (--room ID | --code CODE): writes the EEPROM when missing, takes a seat (`JOIN 0506`, then `SHOP` with
+//!           this PC's tunnel id), starts the tunnel and prints `{"event":"ready","node":10+seat,"server":"127.0.0.1"}`.
 //!     both: `{"event":"guest","seat":N,"state":"joined"|"left"}` on a host as guests take and leave seats,
+//!           `{"event":"room","room":"..","code":".."}` when the lobby lost the host's room and a new one was made,
 //!           `{"event":"stopped"}` after a normal stop (exit 0), and
 //!           `{"event":"error","code":"...","message":"..."}` (exit 2) with codes `usage`, `missing_file`,
-//!           `already_running`, `config`, `io`, `tunnel`, `seat_taken`, `host_unreachable`, `server_start`.
+//!           `already_running`, `config`, `io`, `tunnel`, `seat_taken`, `host_unreachable`, `not_in_room`,
+//!           `lobby_unreachable`, `lobby_old`, `room_full`, `room_closed`, `lobby`, `server_start`.
 //!
 //! If this program is killed, Windows closes the job and ends the server program and its children.
 
+use forza::online::lobby;
 use forza::service::Log;
 use serde_json::json;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,6 +46,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use vslink::naomi::{self, NaomiConfig, Role, SeatEvent};
 use vslink::naomi_host::{self, Job, PrepareError};
+use vslink::room::{self, HostRoom, LobbyAddrError, RoomError, RoomHook};
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -94,6 +105,31 @@ fn delay_knob(v: Option<&str>) -> Duration {
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|ms| *ms <= 2000);
     Duration::from_millis(ms.unwrap_or(0))
+}
+
+/// Applies `--relay-url` and, when given, `--relay-ca FILE` (a self-hosted relay's CA certificate PEM).
+fn apply_relay(cfg: &mut NaomiConfig, args: &[String]) -> Result<(), String> {
+    if let Some(url) = value(args, "--relay-url") {
+        let ca = value(args, "--relay-ca").map(Path::new);
+        cfg.set_relay(url, ca)?;
+    }
+    Ok(())
+}
+
+/// The lobby address from `--lobby` (default [`room::DEFAULT_LOBBY`]).
+fn lobby_addr_arg(args: &[String]) -> Result<SocketAddr, String> {
+    let text = value(args, "--lobby").unwrap_or(room::DEFAULT_LOBBY);
+    room::lobby_addr(text).map_err(|e| match e {
+        LobbyAddrError::Usage(m) => game_error("usage", m),
+        LobbyAddrError::Unreachable(m) => game_error("lobby_unreachable", m),
+    })
+}
+
+/// An error event for a lobby outcome and its message for the stderr line and exit code 2.
+fn room_error(err: RoomError) -> String {
+    let code = err.code();
+    let message = err.message().to_owned();
+    game_error(code, message)
 }
 
 /// Prints one line to stdout; a closed or missing stdout is ignored.
@@ -174,12 +210,115 @@ fn seat_hook() -> naomi::SeatHook {
 
 /// The error code for a failed join tunnel start.
 fn tunnel_error_code(message: &str) -> &'static str {
-    if message.contains("seat in use") {
+    if message.contains("not_in_room") {
+        "not_in_room"
+    } else if message.contains("lobby_unreachable") {
+        "lobby_unreachable"
+    } else if message.contains("seat in use") {
         "seat_taken"
     } else if message.contains("did not answer") || message.contains("refused seat") {
         "host_unreachable"
     } else {
         "tunnel"
+    }
+}
+
+/// `rooms [--lobby HOST:PORT]`: the public WCCF 2005-06 rooms as one JSON line.
+fn rooms_command(args: &[String]) -> Result<(), String> {
+    let addr = lobby_addr_arg(args)?;
+    let lobby = lobby::fetch_0506(addr).map_err(|e| {
+        if e.starts_with("ERR") {
+            game_error("lobby_old", e)
+        } else {
+            game_error("lobby_unreachable", e)
+        }
+    })?;
+    let rooms: Vec<serde_json::Value> = room::room_rows(&lobby)
+        .into_iter()
+        .map(|r| {
+            json!({
+                "id": r.id,
+                "name": r.name,
+                "players": r.players,
+                "max": r.max,
+            })
+        })
+        .collect();
+    print_event(json!({"event": "rooms", "rooms": rooms}));
+    Ok(())
+}
+
+/// A guest's lobby seat kept with `HEARTBEAT` every `HEARTBEAT_EVERY` s; dropped or [`Beat::release`] stops its beats.
+struct Beat {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    addr: SocketAddr,
+    ticket: String,
+}
+
+impl Beat {
+    fn start(addr: SocketAddr, ticket: String, log: Log) -> Beat {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let t = ticket.clone();
+        let thread = std::thread::spawn(move || {
+            let every = Duration::from_secs(lobby::HEARTBEAT_EVERY);
+            let mut failing = false;
+            loop {
+                let end = Instant::now() + every;
+                while Instant::now() < end {
+                    if flag.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let left = end.saturating_duration_since(Instant::now());
+                    std::thread::sleep(left.min(Duration::from_millis(100)));
+                }
+                if flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                match lobby::heartbeat(addr, &t) {
+                    Ok(true) => failing = false,
+                    Ok(false) => {
+                        log("room seat: the lobby no longer holds it");
+                        return;
+                    }
+                    Err(e) => {
+                        if !failing {
+                            log(&format!(
+                                "room seat: the lobby did not answer ({e}); trying again"
+                            ));
+                        }
+                        failing = true;
+                    }
+                }
+            }
+        });
+        Beat {
+            stop,
+            thread: Some(thread),
+            addr,
+            ticket,
+        }
+    }
+
+    fn join(&mut self) {
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+
+    /// Stops the beats and frees the seat at once (`RELEASE`).
+    fn release(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.join();
+        let _ = lobby::release(self.addr, &self.ticket);
+    }
+}
+
+impl Drop for Beat {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.join();
     }
 }
 
@@ -196,6 +335,9 @@ fn host_game(args: &[String]) -> Result<(), String> {
         },
         Err(e) => return Err(game_error("usage", e)),
     };
+    let max = players - 1;
+    let name = value(args, "--name").unwrap_or("").to_owned();
+    let public = !args.iter().any(|a| a == "--private");
     if !game.is_dir() {
         return Err(game_error(
             "missing_file",
@@ -214,6 +356,7 @@ fn host_game(args: &[String]) -> Result<(), String> {
             format!("a WCCF 2005-06 server already runs: {procs}"),
         ));
     }
+    let lobby = lobby_addr_arg(args)?;
     stop_on_stdin_eof();
     if let Err(e) = naomi_host::ensure_eeprom(&game) {
         return Err(game_error(
@@ -224,7 +367,9 @@ fn host_game(args: &[String]) -> Result<(), String> {
             ),
         ));
     }
-    naomi::own_id(&key).map_err(|e| game_error("io", format!("{}: {e}", key.display())))?;
+    let own =
+        naomi::own_id(&key).map_err(|e| game_error("io", format!("{}: {e}", key.display())))?;
+    let host_id = naomi::id_text(&own);
     let log = file_log(&key).map_err(|e| game_error("io", e))?;
     let server = match naomi_host::prepare_server(&game, players) {
         Ok(server) => server,
@@ -237,14 +382,10 @@ fn host_game(args: &[String]) -> Result<(), String> {
             return Err(game_error(code, e.to_string()));
         }
     };
-    let mut cfg = NaomiConfig::public(Role::Host, key, log);
-    if let Some(url) = value(args, "--relay-url") {
-        cfg.set_relay(url, None)
-            .map_err(|e| game_error("usage", e))?;
-    }
+    let mut cfg = NaomiConfig::public(Role::Host, key, log.clone());
+    apply_relay(&mut cfg, args).map_err(|e| game_error("usage", e))?;
     cfg.delay = delay_knob(std::env::var("VSLINK_DELAY_MS").ok().as_deref()) / 2;
     cfg.on_seat = Some(seat_hook());
-    let link = naomi::spawn(cfg).map_err(|e| game_error("tunnel", format!("the tunnel: {e}")))?;
     let job = Job::new().map_err(|e| game_error("server_start", format!("the job: {e}")))?;
     let wccfd = server.join("wccfd.exe");
     let mut command = Command::new(&wccfd);
@@ -262,13 +403,11 @@ fn host_game(args: &[String]) -> Result<(), String> {
         if STOP.load(Ordering::Relaxed) {
             drop(child);
             drop(job);
-            drop(link);
             print_event(json!({"event": "stopped"}));
             return Ok(());
         }
         if let Ok(Some(status)) = child.try_wait() {
             drop(job);
-            drop(link);
             return Err(game_error(
                 "server_start",
                 format!(
@@ -282,7 +421,6 @@ fn host_game(args: &[String]) -> Result<(), String> {
         }
         if Instant::now() >= deadline {
             drop(job);
-            drop(link);
             return Err(game_error(
                 "server_start",
                 format!(
@@ -293,11 +431,55 @@ fn host_game(args: &[String]) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    print_event(json!({"event": "ready", "node": 10, "server": "127.0.0.1"}));
+    let on_room: RoomHook = Arc::new(|id: &str, code: &str| {
+        print_event(json!({"event": "room", "room": id, "code": code}));
+    });
+    let host_room = match HostRoom::open(lobby, &host_id, max, public, &name, log, on_room) {
+        Ok(room) => room,
+        Err(e) => {
+            let code = e.code();
+            let message = e.message().to_owned();
+            drop(child);
+            drop(job);
+            return Err(game_error(code, message));
+        }
+    };
+    if STOP.load(Ordering::Relaxed) {
+        drop(host_room);
+        drop(child);
+        drop(job);
+        print_event(json!({"event": "stopped"}));
+        return Ok(());
+    }
+    cfg.admit = Some(host_room.admit());
+    let link = match naomi::spawn(cfg) {
+        Ok(link) => link,
+        Err(e) => {
+            drop(host_room);
+            drop(child);
+            drop(job);
+            return Err(game_error("tunnel", format!("the tunnel: {e}")));
+        }
+    };
+    let Some((room_id, room_code)) = host_room.current() else {
+        drop(host_room);
+        drop(link);
+        drop(child);
+        drop(job);
+        return Err(game_error("lobby", "the room went away before ready"));
+    };
+    print_event(json!({
+        "event": "ready",
+        "node": 10,
+        "server": "127.0.0.1",
+        "room": room_id,
+        "code": room_code,
+    }));
     wait_stop();
+    drop(host_room);
+    drop(link);
     drop(child);
     drop(job);
-    drop(link);
     print_event(json!({"event": "stopped"}));
     Ok(())
 }
@@ -308,10 +490,28 @@ fn join_game(args: &[String]) -> Result<(), String> {
     let game = PathBuf::from(
         value(args, "--game").ok_or_else(|| game_error("usage", "--game DIR is missing"))?,
     );
-    let host_text = need(args, "--host").map_err(|e| game_error("usage", e))?;
-    let host = naomi::parse_id(host_text)
-        .ok_or_else(|| game_error("usage", format!("--host {host_text}: not an endpoint id")))?;
-    let seat = seat(args).map_err(|e| game_error("usage", e))?;
+    let room_text = value(args, "--room");
+    let code_text = value(args, "--code");
+    if room_text.is_some() && code_text.is_some() {
+        return Err(game_error("usage", "--room and --code: give one"));
+    }
+    let by_room = room_text.is_some() || code_text.is_some();
+    if by_room && (args.iter().any(|a| a == "--host") || args.iter().any(|a| a == "--seat")) {
+        return Err(game_error(
+            "usage",
+            "--room/--code and --host/--seat: give one",
+        ));
+    }
+    let direct = if by_room {
+        None
+    } else {
+        let host_text = need(args, "--host").map_err(|e| game_error("usage", e))?;
+        let host = naomi::parse_id(host_text).ok_or_else(|| {
+            game_error("usage", format!("--host {host_text}: not an endpoint id"))
+        })?;
+        let seat = seat(args).map_err(|e| game_error("usage", e))?;
+        Some((host, seat))
+    };
     if !game.is_dir() {
         return Err(game_error(
             "missing_file",
@@ -334,29 +534,49 @@ fn join_game(args: &[String]) -> Result<(), String> {
             ),
         ));
     }
-    naomi::own_id(&key).map_err(|e| game_error("io", format!("{}: {e}", key.display())))?;
+    let own =
+        naomi::own_id(&key).map_err(|e| game_error("io", format!("{}: {e}", key.display())))?;
     let log = file_log(&key).map_err(|e| game_error("io", e))?;
-    let mut cfg = NaomiConfig::public(Role::Join { host, seat }, key, log);
-    if let Some(url) = value(args, "--relay-url") {
-        cfg.set_relay(url, None)
-            .map_err(|e| game_error("usage", e))?;
-    }
+    let (role, seat_no, joined) = if let Some((host, seat)) = direct {
+        (Role::Join { host, seat }, seat, None)
+    } else {
+        let lobby = lobby_addr_arg(args)?;
+        let selector = room_text.or(code_text).unwrap_or_default();
+        let joined = room::join_room(lobby, selector, &own).map_err(room_error)?;
+        let role = Role::Join {
+            host: joined.host,
+            seat: joined.seat,
+        };
+        (role, joined.seat, Some((lobby, joined.ticket)))
+    };
+    let mut cfg = NaomiConfig::public(role, key, log.clone());
+    apply_relay(&mut cfg, args).map_err(|e| game_error("usage", e))?;
     cfg.delay = delay_knob(std::env::var("VSLINK_DELAY_MS").ok().as_deref()) / 2;
     let link = match naomi::spawn(cfg) {
         Ok(link) => link,
         Err(e) => {
+            if let Some((addr, ticket)) = &joined {
+                let _ = lobby::release(*addr, ticket);
+            }
             let message = format!("the tunnel: {e}");
             let code = tunnel_error_code(&message);
             return Err(game_error(code, message));
         }
     };
     if STOP.load(Ordering::Relaxed) {
+        if let Some((addr, ticket)) = &joined {
+            let _ = lobby::release(*addr, ticket);
+        }
         drop(link);
         print_event(json!({"event": "stopped"}));
         return Ok(());
     }
-    print_event(json!({"event": "ready", "node": 10 + seat, "server": "127.0.0.1"}));
+    let beat = joined.map(|(addr, ticket)| Beat::start(addr, ticket, log));
+    print_event(json!({"event": "ready", "node": 10 + seat_no, "server": "127.0.0.1"}));
     wait_stop();
+    if let Some(beat) = beat {
+        beat.release();
+    }
     drop(link);
     print_event(json!({"event": "stopped"}));
     Ok(())
@@ -364,11 +584,14 @@ fn join_game(args: &[String]) -> Result<(), String> {
 
 fn run(args: &[String]) -> Result<(), String> {
     let cmd = args.first().map(String::as_str);
-    if !matches!(cmd, Some("id" | "host" | "join")) {
+    if !matches!(cmd, Some("id" | "rooms" | "host" | "join")) {
         return Err(
-            "usage: wccf0506-link id --key FILE | host --key FILE [--game DIR --players N] [--relay-url URL] | join --host ID --seat N --key FILE [--game DIR] [--relay-url URL]"
+            "usage: wccf0506-link id --key FILE | rooms [--lobby HOST:PORT] | host --key FILE [--relay-url URL] | host --game DIR --players 2-9 --key FILE [--name NAME] [--private] [--lobby HOST:PORT] [--relay-url URL] | join --host ID --seat N --key FILE [--relay-url URL] | join --game DIR (--room ID | --code CODE) --key FILE [--lobby HOST:PORT] [--relay-url URL] | join --game DIR --host ID --seat N --key FILE [--relay-url URL] (only against a host started without a room)"
                 .into(),
         );
+    }
+    if cmd == Some("rooms") {
+        return rooms_command(args);
     }
     let has_game = args.iter().any(|a| a == "--game");
     match cmd {
@@ -386,9 +609,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let knob = delay_knob(std::env::var("VSLINK_DELAY_MS").ok().as_deref());
     let cfg = |role| -> Result<NaomiConfig, String> {
         let mut c = NaomiConfig::public(role, key.clone(), log.clone());
-        if let Some(url) = value(args, "--relay-url") {
-            c.set_relay(url, None)?;
-        }
+        apply_relay(&mut c, args)?;
         c.delay = knob / 2;
         Ok(c)
     };
@@ -448,6 +669,18 @@ mod tests {
             "seat_taken"
         );
         assert_eq!(
+            tunnel_error_code(
+                "the tunnel: the host abc did not answer: the host refused seat 1: not_in_room"
+            ),
+            "not_in_room"
+        );
+        assert_eq!(
+            tunnel_error_code(
+                "the tunnel: the host abc did not answer: the host refused seat 1: lobby_unreachable"
+            ),
+            "lobby_unreachable"
+        );
+        assert_eq!(
             tunnel_error_code("the tunnel: the host abc did not answer: no answer in 20 s"),
             "host_unreachable"
         );
@@ -456,5 +689,17 @@ mod tests {
             "host_unreachable"
         );
         assert_eq!(tunnel_error_code("the tunnel: key missing"), "tunnel");
+    }
+
+    #[test]
+    fn room_errors_map_to_fixed_codes() {
+        assert_eq!(
+            RoomError::Unreachable("refused".into()).code(),
+            "lobby_unreachable"
+        );
+        assert_eq!(RoomError::Old("ERR say WANT".into()).code(), "lobby_old");
+        assert_eq!(RoomError::Full.code(), "room_full");
+        assert_eq!(RoomError::Closed.code(), "room_closed");
+        assert_eq!(RoomError::Other("x".into()).code(), "lobby");
     }
 }

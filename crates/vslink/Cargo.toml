@@ -37,6 +37,8 @@ windows-sys = { workspace = true, features = [
 iroh = { workspace = true, features = ["test-utils"] }
 # examples/nat_peer.rs: a test relay bound where the Docker NAT harness's homes reach it (test_utils binds loopback only)
 iroh-relay = { version = "1.4.1", default-features = false, features = ["server", "test-utils"] }
+# tests/naomi_game.rs, tests/naomi_room.rs: the real lobby desk on loopback for the 2005-06 rooms
+forza-server = { path = "../server" }
 
 [lints]
 workspace = true

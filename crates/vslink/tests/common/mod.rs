@@ -1,0 +1,91 @@
+//! Shared helpers for the 2005-06 lobby tests: an in-process iroh test relay whose self-signed certificate is also
+//! written as a PEM file, so the `wccf0506-link` binary can trust it with `--relay-ca` (as a self-hosted relay's CA).
+
+use iroh_relay::server::{
+    AllowAll, CertConfig, QuicConfig, RelayConfig as RelayServerConfig, RelayUrls, Server,
+    ServerConfig, TlsConfig,
+};
+use iroh_relay::{RelayConfig, RelayMap, RelayQuicConfig};
+use std::fs;
+use std::net::{Ipv4Addr, TcpListener};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub struct Relay {
+    pub map: RelayMap,
+    pub url: String,
+    pub ca_pem: PathBuf,
+    _server: Server,
+    _rt: tokio::runtime::Runtime,
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.ca_pem);
+    }
+}
+
+/// A loopback iroh relay with QUIC, as `iroh::test_utils::run_relay_server`, plus its CA certificate as PEM.
+pub fn relay(name: &str) -> Relay {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (certs, server_config) = iroh_relay::server::testing::self_signed_tls_certs_and_config();
+    let https_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let tls = TlsConfig::from_https_listener(https_listener, CertConfig::Manual { server_config })
+        .unwrap();
+    let relay_url = format!("https://{}", tls.https_bind_addr);
+    let mut relay = RelayServerConfig::new((Ipv4Addr::LOCALHOST, 0));
+    relay.tls = Some(tls);
+    relay.key_cache_capacity = Some(1024);
+    relay.access = Arc::new(AllowAll);
+    relay.relay_urls = Some(RelayUrls::new([relay_url.parse().unwrap()]).unwrap());
+    let mut config = ServerConfig::default();
+    config.relay = Some(relay);
+    config.quic = Some(QuicConfig::new((Ipv4Addr::LOCALHOST, 0)));
+    let server = rt.block_on(Server::spawn(config)).unwrap();
+    let url = format!("https://{}", server.https_addr().unwrap());
+    let quic = server.quic_addr().map(|a| RelayQuicConfig::new(a.port()));
+    let map: RelayMap = RelayConfig::new(url.parse().unwrap(), quic).into();
+    let ca_pem =
+        std::env::temp_dir().join(format!("vslink_relay_{name}_{}.pem", std::process::id()));
+    fs::write(&ca_pem, pem(certs[0].as_ref())).unwrap();
+    Relay {
+        map,
+        url,
+        ca_pem,
+        _server: server,
+        _rt: rt,
+    }
+}
+
+/// A DER certificate as PEM (`-----BEGIN CERTIFICATE-----`).
+fn pem(der: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut body = String::new();
+    for chunk in der.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        body.push(TABLE[(n >> 18 & 63) as usize] as char);
+        body.push(TABLE[(n >> 12 & 63) as usize] as char);
+        body.push(if chunk.len() > 1 {
+            TABLE[(n >> 6 & 63) as usize] as char
+        } else {
+            '='
+        });
+        body.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+    for line in body.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(line).unwrap());
+        out.push('\n');
+    }
+    out.push_str("-----END CERTIFICATE-----\n");
+    out
+}

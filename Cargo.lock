@@ -7126,6 +7126,7 @@ version = "0.5.1"
 dependencies = [
  "bytes",
  "forza",
+ "forza-server",
  "getrandom 0.3.4",
  "iroh",
  "iroh-relay",
