@@ -9,8 +9,10 @@
 //!   distinct peer IP. All eight listeners on 127.0.0.11-18:10703 bind at host start; a connection on an empty seat
 //!   is closed at once and logged, while a guest's connections become host-to-guest bi-streams headed
 //!   [`REVERSE_PORT`]. Any header port outside the list is refused and logged.
-//! - The seat goes in a short handshake on the guest's first bi-stream: one byte, 1-8. A second guest on a seat already
-//!   in use is refused and logged.
+//! - The host decides the seat, in a short handshake on the guest's first bi-stream. The guest sends its wish (1-8) and
+//!   whether it insists ([`INSIST`], once its game runs on that seat); the host answers with the seat it gives: the
+//!   wish, or the lowest free one up to [`NaomiConfig::max`] unless the guest insists. One seat per EndpointId: a new
+//!   connection of the same id replaces the old one.
 //! - Streams are lz4 frames (`crate::pack`), negotiated by the tunnel's own ALPN [`ALPN`]. The test-only delay
 //!   ([`NaomiConfig::delay`], the CLI's `VSLINK_DELAY_MS` / 2) holds each chunk this much longer; reading goes on
 //!   meanwhile, so it adds delay without cutting the rate.
@@ -23,8 +25,10 @@ use crate::net::{
 };
 use crate::pack::{Packer, Unpacker, size};
 use forza::service::{Handle, Log};
+pub use iroh::SecretKey;
 use iroh::endpoint::{
-    Connection, ConnectionError, IdleTimeout, QuicTransportConfig, RecvStream, SendStream, presets,
+    Connection, ConnectionError, IdleTimeout, QuicTransportConfig, RecvStream, SendStream, VarInt,
+    presets,
 };
 use iroh::tls::CaTlsConfig;
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMap, RelayMode};
@@ -42,39 +46,44 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, interval, sleep, sleep_until, timeout};
 
 /// Both tunnel ends must speak this ALPN: the stream bytes are lz4 frames from the first byte after the port header.
-pub const ALPN: &[u8] = b"forza-wccf/wccf0506/1";
+/// 2: the host answers the handshake with the seat it gives.
+pub const ALPN: &[u8] = b"forza-wccf/wccf0506/2";
 /// The ports a guest's game dials on its own loopback (control, match instances and pumpken).
 pub const FORWARD_PORTS: [u16; 13] = [
     59000, 59001, 59002, 59003, 59004, 59005, 59006, 59007, 59008, 59101, 59102, 59104, 59300,
 ];
+/// The projector's port. No satellite has been seen on it, so a room host ([`NaomiConfig::projector`]) keeps it closed.
+pub const PROJECTOR_PORT: u16 = 59102;
 /// The NetDIMM port the server tree dials back on each satellite.
 pub const REVERSE_PORT: u16 = 10703;
 /// Guests a host serves at once: seats 1-8, the first eight loopback addresses 127.0.0.11-18.
 pub const MAX_GUESTS: usize = 8;
-/// Host: guests checked against the room at once; more at the door are refused without a check.
-const MAX_ADMITTING: usize = MAX_GUESTS * 2;
+/// Host: connections without a seat yet at once; more are refused.
+const MAX_AT_DOOR: usize = MAX_GUESTS * 2;
 /// The header a guest sends for a forward stream; `u16` little-endian.
 pub const HEADER_LEN: usize = 2;
 /// Host: the close code for a seat already in use; the guest reads the reason `seat in use`.
 const CLOSE_SEAT_IN_USE: u8 = 1;
 /// Host: the close code for a missing or malformed seat handshake.
 const CLOSE_BAD_HANDSHAKE: u8 = 2;
-/// Host: the close code when its listener on the guest's address:10703 cannot bind.
-const CLOSE_NO_LISTENER: u8 = 3;
 /// Host: the close code for a guest its room does not name; the guest reads the reason `not_in_room`.
 pub const CLOSE_NOT_IN_ROOM: u8 = 4;
 /// Host: the close code when its room's guest list did not come back; the guest reads `lobby_unreachable`.
 pub const CLOSE_NO_ANSWER: u8 = 5;
-/// Host's answer on the handshake stream once the seat is admitted.
-const HANDSHAKE_ACK: u8 = 1;
+/// Host: the close code for a guest's connection when the same id made a new one.
+const CLOSE_REPLACED: u8 = 6;
+/// The handshake's second byte: no other seat than the wish will do.
+const INSIST: u8 = 1;
 /// Streams a guest may hold open in one direction at once (the game uses a handful; reconnects add).
 const MAX_STREAMS: usize = 64;
+/// Bytes one connection may leave unread here, over all its streams.
+const RECEIVE_WINDOW: u32 = 8 << 20;
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
 /// Above the game's 30 s silence error (2001).
 const IDLE: Duration = Duration::from_secs(60);
-/// Join: how long a broken link is dialled again before the host counts as lost. The host may hold the old connection,
-/// and so refuse the seat, for up to [`IDLE`] after this side gave it up; one more dial ([`LINK_WAIT`]) fits after that.
-const LOST_AFTER: Duration = Duration::from_secs(80);
+/// Join: how long a broken link is dialled again before the host counts as lost. A room host keeps the guest's place as
+/// long (`vslink::room`).
+pub const LOST_AFTER: Duration = Duration::from_secs(80);
 /// How long a local connection waits for the link to the host, and a stream's port header.
 const LINK_WAIT: Duration = Duration::from_secs(20);
 /// Chunks (16 KiB at most each) one direction holds under the test delay before its reader waits: 17 s of the match's
@@ -98,12 +107,20 @@ pub enum SeatEvent {
     Left { seat: u8 },
 }
 
-/// Host callback for [`SeatEvent`]; the CLI with `--game` prints these as JSON lines.
+/// Host callback for [`SeatEvent`]; the CLI with `--game` prints these as JSON lines. It runs with the seats locked, so
+/// that events come in order: it must not block.
 pub type SeatHook = Arc<dyn Fn(SeatEvent) + Send + Sync>;
 
-/// Host: whether a guest's EndpointId may come in (a room's guest list, `vslink::room::HostRoom::admit`). It may
-/// block (it runs off the network threads); None lets in anyone who knows the host's id.
-pub type Admit = Arc<dyn Fn(&EndpointId) -> Verdict + Send + Sync>;
+/// Host: who may come in (a room's guest list, `vslink::room::HostRoom::admit`).
+pub trait Door: Send + Sync {
+    /// Whether this EndpointId may come in. It may block (it runs off the network threads).
+    fn admit(&self, id: &EndpointId) -> Verdict;
+    /// A connection let in has ended: `broken` when its link went down, else one side closed it. It must not block.
+    fn left(&self, id: &EndpointId, broken: bool);
+}
+
+/// The host's [`Door`]; None lets in anyone who knows the host's id.
+pub type Admit = Arc<dyn Door>;
 
 /// What an [`Admit`] rule says of a guest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,7 +136,7 @@ pub enum Verdict {
 pub enum Role {
     /// The server tree's PC: guests dial this endpoint.
     Host,
-    /// A satellite elsewhere: dials the host's EndpointId and asks for `seat` (1-8).
+    /// A satellite elsewhere: dials the host's EndpointId and asks for `seat` (1-8); [`NaomiLink::seat`] is what it got.
     Join { host: EndpointId, seat: u8 },
 }
 
@@ -132,8 +149,10 @@ pub struct NaomiConfig {
     pub ca: Option<CaTlsConfig>,
     /// No direct paths: everything through the relay (tests).
     pub relay_only: bool,
-    /// The endpoint's secret key, made on first use (the host's id stays the same across runs).
+    /// The endpoint's secret key file, made on first use (the id stays the same across runs).
     pub key: PathBuf,
+    /// Used in place of the key file (a room host's id is new at each start).
+    pub secret: Option<SecretKey>,
     pub log: Log,
     /// Test only: held this long more in each direction on this side (`VSLINK_DELAY_MS` / 2); zero in play.
     pub delay: Duration,
@@ -147,6 +166,10 @@ pub struct NaomiConfig {
     pub on_seat: Option<SeatHook>,
     /// Host: who may come in ([`Admit`]); None lets in anyone who knows the host's id.
     pub admit: Option<Admit>,
+    /// Host: the highest seat it gives, 1-8.
+    pub max: u8,
+    /// Host: whether [`PROJECTOR_PORT`] is forwarded too.
+    pub projector: bool,
     /// Silence after which a connection counts as broken ([`IDLE`] in play; tests shorten it).
     pub idle: Duration,
     /// Join: how long a broken link may stay down before [`NaomiLink::host_lost`] ([`LOST_AFTER`] in play; tests
@@ -163,12 +186,15 @@ impl NaomiConfig {
             ca: None,
             relay_only: false,
             key,
+            secret: None,
             log,
             delay: Duration::ZERO,
             server: Ipv4Addr::LOCALHOST,
             local: Ipv4Addr::LOCALHOST,
             on_seat: None,
             admit: None,
+            max: MAX_GUESTS as u8,
+            projector: true,
             idle: IDLE,
             lost_after: LOST_AFTER,
         }
@@ -191,6 +217,8 @@ pub struct NaomiLink {
     pub handle: Handle,
     /// This endpoint's id (the host's is what guests dial).
     pub id: EndpointId,
+    /// Join: the seat the host gave (0 on a host).
+    pub seat: u8,
     lost: Arc<AtomicBool>,
 }
 
@@ -214,19 +242,59 @@ struct Sh {
     server: Ipv4Addr,
     on_seat: Option<SeatHook>,
     admit: Option<Admit>,
-    /// Guests checked against the room at once; more at the door are refused without a check.
-    admitting: AtomicUsize,
+    max: u8,
+    projector: bool,
+    /// Host: connections without a seat yet ([`MAX_AT_DOOR`]).
+    at_door: AtomicUsize,
 }
 
-/// Frees a host seat when the guest's handler ends.
+/// Counts one connection without a seat.
+struct AtDoor(Arc<Sh>);
+
+impl AtDoor {
+    fn enter(sh: &Arc<Sh>) -> Option<AtDoor> {
+        let me = AtDoor(sh.clone());
+        (sh.at_door.fetch_add(1, Ordering::Relaxed) < MAX_AT_DOOR).then_some(me)
+    }
+}
+
+impl Drop for AtDoor {
+    fn drop(&mut self) {
+        self.0.at_door.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Tells the [`Door`] when a connection it let in ends.
+struct Admitted {
+    door: Admit,
+    conn: Connection,
+}
+
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        let closed = matches!(
+            self.conn.close_reason(),
+            None | Some(ConnectionError::ApplicationClosed(_) | ConnectionError::LocallyClosed)
+        );
+        self.door.left(self.conn.remote_id().as_bytes(), !closed);
+    }
+}
+
+/// Frees a host seat when the guest's handler ends, unless a newer connection has it.
 struct SeatGuard {
     sh: Arc<Sh>,
-    idx: usize,
+    seat: u8,
+    conn: usize,
 }
 
 impl Drop for SeatGuard {
     fn drop(&mut self) {
-        self.sh.seats.lock().unwrap_or_else(PoisonError::into_inner)[self.idx] = None;
+        let mut seats = self.sh.seats.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = &mut seats[usize::from(self.seat - 1)];
+        if held.as_ref().is_some_and(|c| c.stable_id() == self.conn) {
+            *held = None;
+            self.sh.tell(SeatEvent::Left { seat: self.seat });
+        }
     }
 }
 
@@ -378,51 +446,87 @@ async fn splice(
 // ---- host ----
 
 impl Sh {
-    fn take_seat(self: &Arc<Self>, seat: u8, conn: &Connection) -> Option<SeatGuard> {
-        let idx = usize::from(seat - 1);
-        let mut seats = self.seats.lock().unwrap_or_else(PoisonError::into_inner);
-        if seats[idx].is_some() {
-            return None;
+    fn tell(&self, event: SeatEvent) {
+        if let Some(hook) = &self.on_seat {
+            hook(event);
         }
-        seats[idx] = Some(conn.clone());
+    }
+
+    /// The seat for `conn`: its wish, or the lowest free one unless it insists. A seat its id holds already counts as
+    /// free: the old connection ends. None: no seat free for it.
+    fn take_seat(self: &Arc<Self>, wish: u8, insist: bool, conn: &Connection) -> Option<SeatGuard> {
+        let mut seats = self.seats.lock().unwrap_or_else(PoisonError::into_inner);
+        let id = conn.remote_id();
+        let mine = |c: &Connection| c.remote_id() == id;
+        let free = |n: &u8| {
+            let i = usize::from(n - 1);
+            self.usable[i] && seats[i].as_ref().is_none_or(mine)
+        };
+        let seat = Some(wish)
+            .filter(free)
+            .or_else(|| (1..=self.max).find(|n| !insist && free(n)))?;
+        let old = (1..=self.max).find(|n| seats[usize::from(n - 1)].as_ref().is_some_and(mine));
+        if let Some(old) = old
+            && let Some(c) = seats[usize::from(old - 1)].take()
+        {
+            (self.log)(&format!(
+                "guest {}: a new connection replaces the one on seat {old}",
+                id_text(id.as_bytes())
+            ));
+            c.close(CLOSE_REPLACED.into(), b"replaced");
+            if old != seat {
+                self.tell(SeatEvent::Left { seat: old });
+            }
+        }
+        seats[usize::from(seat - 1)] = Some(conn.clone());
+        if old != Some(seat) {
+            self.tell(SeatEvent::Joined { seat });
+        }
         Some(SeatGuard {
             sh: self.clone(),
-            idx,
+            seat,
+            conn: conn.stable_id(),
         })
     }
 
     async fn host(self: Arc<Self>) {
         while let Some(inc) = self.ep.accept().await {
+            let Some(door) = AtDoor::enter(&self) else {
+                (self.log)(&format!(
+                    "a guest refused: {MAX_AT_DOOR} at the door already"
+                ));
+                inc.refuse();
+                continue;
+            };
             let me = self.clone();
             tokio::spawn(async move {
-                match inc.await {
-                    Ok(c) => me.serve_guest(c).await,
-                    Err(e) => (me.log)(&format!("incoming guest: {e}")),
+                match timeout(LINK_WAIT, inc).await {
+                    Ok(Ok(c)) => me.serve_guest(c, door).await,
+                    Ok(Err(e)) => (me.log)(&format!("incoming guest: {e}")),
+                    Err(_) => (me.log)("incoming guest: no connection in time"),
                 }
             });
         }
     }
 
-    async fn serve_guest(self: Arc<Self>, conn: Connection) {
+    async fn serve_guest(self: Arc<Self>, conn: Connection, door: AtDoor) {
         let who = id_text(conn.remote_id().as_bytes());
         // the room first, so a stranger never holds a seat or a listener while it is checked
+        let mut admitted = None;
         if let Some(admit) = self.admit.clone() {
-            if self.admitting.fetch_add(1, Ordering::Relaxed) >= MAX_ADMITTING {
-                self.admitting.fetch_sub(1, Ordering::Relaxed);
-                (self.log)(&format!(
-                    "guest {who}: {MAX_ADMITTING} at the door already, refused"
-                ));
-                conn.close(CLOSE_NO_ANSWER.into(), b"lobby_unreachable");
-                return;
-            }
             let id = *conn.remote_id().as_bytes();
-            let verdict = match tokio::task::spawn_blocking(move || admit(&id)).await {
+            let asked = admit.clone();
+            let verdict = match tokio::task::spawn_blocking(move || asked.admit(&id)).await {
                 Ok(v) => v,
                 Err(_) => Verdict::NoAnswer,
             };
-            self.admitting.fetch_sub(1, Ordering::Relaxed);
             match verdict {
-                Verdict::In => {}
+                Verdict::In => {
+                    admitted = Some(Admitted {
+                        door: admit,
+                        conn: conn.clone(),
+                    });
+                }
                 Verdict::NotInRoom => {
                     (self.log)(&format!("guest {who} refused: not in the room"));
                     conn.close(CLOSE_NOT_IN_ROOM.into(), b"not_in_room");
@@ -437,7 +541,6 @@ impl Sh {
                 }
             }
         }
-        // the seat handshake is the guest's first bi-stream: one byte, 1-8
         let (mut hw, mut hr) = match timeout(LINK_WAIT, conn.accept_bi()).await {
             Ok(Ok(x)) => x,
             Ok(Err(e)) => {
@@ -453,44 +556,36 @@ impl Sh {
                 return;
             }
         };
-        let mut seat_byte = [0u8; 1];
-        if !matches!(
-            timeout(LINK_WAIT, hr.read_exact(&mut seat_byte)).await,
-            Ok(Ok(_))
-        ) {
+        let mut ask = [0u8; 2];
+        if !matches!(timeout(LINK_WAIT, hr.read_exact(&mut ask)).await, Ok(Ok(_))) {
             (self.log)(&format!("guest {who}: handshake: bad or missing seat"));
             conn.close(CLOSE_BAD_HANDSHAKE.into(), b"bad handshake");
             return;
         }
-        let seat = seat_byte[0];
-        if !(1..=MAX_GUESTS as u8).contains(&seat) {
+        let [wish, insist] = ask;
+        if !(1..=self.max).contains(&wish) {
             (self.log)(&format!(
-                "guest {who}: handshake seat {seat} refused: not 1-{MAX_GUESTS}"
+                "guest {who}: handshake seat {wish} refused: not 1-{}",
+                self.max
             ));
             conn.close(CLOSE_BAD_HANDSHAKE.into(), b"bad seat");
             return;
         }
-        if !self.usable[usize::from(seat - 1)] {
-            (self.log)(&format!("guest {who} refused: seat {seat} has no listener"));
-            conn.close(CLOSE_NO_LISTENER.into(), b"cannot listen for 10703");
-            return;
-        }
-        let Some(guard) = self.take_seat(seat, &conn) else {
-            (self.log)(&format!("guest {who} refused: seat {seat} already in use"));
+        let Some(guard) = self.take_seat(wish, insist == INSIST, &conn) else {
+            (self.log)(&format!("guest {who} refused: seat {wish} already in use"));
             conn.close(CLOSE_SEAT_IN_USE.into(), b"seat in use");
             return;
         };
+        drop(door);
+        let seat = guard.seat;
         let ip = guest_ip(seat);
-        if let Err(e) = hw.write_all(&[HANDSHAKE_ACK]).await {
+        if let Err(e) = hw.write_all(&[seat]).await {
             (self.log)(&format!("guest {who}: handshake answer: {e}"));
             return;
         }
         let _ = hw.shutdown().await;
         drop(hr);
         (self.log)(&format!("guest {who} -> {ip}"));
-        if let Some(hook) = &self.on_seat {
-            hook(SeatEvent::Joined { seat });
-        }
         tokio::spawn(watch_path(self.log.clone(), conn.clone()));
         let mut tasks = JoinSet::new();
         loop {
@@ -512,10 +607,8 @@ impl Sh {
                         .map_or_else(|| e.to_string(), |w| close_text(&w));
                     drop(tasks);
                     drop(guard);
+                    drop(admitted);
                     (self.log)(&format!("guest {who} left: {why}"));
-                    if let Some(hook) = &self.on_seat {
-                        hook(SeatEvent::Left { seat });
-                    }
                     return;
                 }
             }
@@ -537,9 +630,9 @@ impl Sh {
                 return;
             }
         };
-        if !is_forward_port(port) {
+        if !is_forward_port(port) || (port == PROJECTOR_PORT && !self.projector) {
             (self.log)(&format!(
-                "guest {who}: stream for port {port} refused: not a WCCF 2005-06 port"
+                "guest {who}: stream for port {port} refused: not a port this host serves"
             ));
             let _ = qw.shutdown().await;
             return;
@@ -667,7 +760,6 @@ struct Join {
     sh: Arc<Sh>,
     host: EndpointAddr,
     link: watch::Sender<Option<Connection>>,
-    seat: u8,
     lost_after: Duration,
     lost: Arc<AtomicBool>,
 }
@@ -687,9 +779,9 @@ impl Join {
         }
     }
 
-    /// The seat handshake: one byte on the guest's first bi-stream, then the host's acknowledgement. A host that
-    /// refuses the seat closes the connection with the reason.
-    async fn handshake(conn: &Connection, seat: u8) -> Result<(), String> {
+    /// The seat handshake on the guest's first bi-stream: the wish and whether it insists, then the host's answer, the
+    /// seat it gives. A host that refuses closes the connection with the reason.
+    async fn handshake(conn: &Connection, seat: u8, insist: bool) -> Result<u8, String> {
         let (mut qw, mut qr) = match timeout(LINK_WAIT, conn.open_bi()).await {
             Ok(Ok(x)) => x,
             Ok(Err(e)) => {
@@ -702,38 +794,41 @@ impl Join {
                 ));
             }
         };
-        qw.write_all(&[seat])
+        qw.write_all(&[seat, if insist { INSIST } else { 0 }])
             .await
             .map_err(|e| format!("handshake: {e}"))?;
         let _ = qw.shutdown().await;
-        let mut ack = [0u8; 1];
-        match timeout(LINK_WAIT, qr.read_exact(&mut ack)).await {
-            Ok(Ok(_)) if ack[0] == HANDSHAKE_ACK => Ok(()),
-            Ok(Ok(_)) => Err(format!("handshake: unexpected answer {}", ack[0])),
+        let mut given = [0u8; 1];
+        match timeout(LINK_WAIT, qr.read_exact(&mut given)).await {
+            Ok(Ok(_)) if (1..=MAX_GUESTS as u8).contains(&given[0]) => Ok(given[0]),
+            Ok(Ok(_)) => Err(format!("handshake: unexpected answer {}", given[0])),
             Ok(Err(e)) => Err(refusal(conn, seat, format!("handshake: {e}")).await),
             Err(_) => Err(format!("handshake: no answer in {} s", LINK_WAIT.as_secs())),
         }
     }
 
-    async fn connect(&self) -> Result<Connection, String> {
+    async fn connect(&self, seat: u8, insist: bool) -> Result<(Connection, u8), String> {
         let conn = self.dial().await?;
-        if let Err(e) = Self::handshake(&conn, self.seat).await {
-            conn.close(0u8.into(), b"handshake failed");
-            return Err(e);
+        match Self::handshake(&conn, seat, insist).await {
+            Ok(given) => Ok((conn, given)),
+            Err(e) => {
+                conn.close(0u8.into(), b"handshake failed");
+                Err(e)
+            }
         }
-        Ok(conn)
     }
 
-    /// Keeps the link to the host up: `first` is the one [`spawn`] made; a dropped link is dialled and handshaken
-    /// again. Only a host that stops closes a seated guest's connection itself, so that counts as lost at once; any
-    /// other end does after `lost_after` without a new link.
-    async fn keep(self: Arc<Self>, first: Connection) {
+    /// Keeps the link to the host up: `first` is the one [`spawn`] made, on `seat`; a dropped link is dialled and
+    /// handshaken again for the same seat (the game's node number is fixed). Only a host that stops closes a
+    /// seated guest's connection itself, so that counts as lost at once; any other end does after `lost_after` without a
+    /// new link.
+    async fn keep(self: Arc<Self>, first: Connection, seat: u8) {
         let mut conn = first;
         let mut reconnected = false;
         loop {
             self.link.send_replace(Some(conn.clone()));
             if reconnected {
-                (self.sh.log)(&format!("link to the host up again (seat {})", self.seat));
+                (self.sh.log)(&format!("link to the host up again (seat {seat})"));
             }
             tokio::spawn(watch_path(self.sh.log.clone(), conn.clone()));
             let inbound = tokio::spawn(self.clone().from_host(conn.clone()));
@@ -747,8 +842,8 @@ impl Join {
             };
             let redial = async {
                 loop {
-                    match self.connect().await {
-                        Ok(c) => break c,
+                    match self.connect(seat, true).await {
+                        Ok((c, _)) => break c,
                         Err(e) => {
                             (self.sh.log)(&format!("host: {e}"));
                             sleep(Duration::from_secs(2)).await;
@@ -867,7 +962,7 @@ impl Join {
 
 type Started = (
     Arc<Sh>,
-    Option<(Arc<Join>, Connection, Vec<(u16, TcpListener)>)>,
+    Option<(Arc<Join>, Connection, u8, Vec<(u16, TcpListener)>)>,
 );
 
 async fn start(cfg: NaomiConfig, lost: Arc<AtomicBool>) -> io::Result<Started> {
@@ -889,9 +984,17 @@ async fn start(cfg: NaomiConfig, lost: Arc<AtomicBool>) -> io::Result<Started> {
         .max_idle_timeout(Some(
             IdleTimeout::try_from(cfg.idle).map_err(io::Error::other)?,
         ))
+        // one for the handshake; the kinds the tunnel never reads are off
+        .max_concurrent_bidi_streams(VarInt::from_u32(MAX_STREAMS as u32 + 1))
+        .max_concurrent_uni_streams(VarInt::from_u32(0))
+        .datagram_receive_buffer_size(None)
+        .receive_window(VarInt::from_u32(RECEIVE_WINDOW))
         .build();
     let mut b = Endpoint::builder(presets::Minimal)
-        .secret_key(load_key(&cfg.key)?)
+        .secret_key(match cfg.secret {
+            Some(key) => key,
+            None => load_key(&cfg.key)?,
+        })
         .relay_mode(RelayMode::Custom(cfg.relay.clone()))
         .clear_address_lookup()
         .alpns(vec![ALPN.to_vec()])
@@ -928,7 +1031,9 @@ async fn start(cfg: NaomiConfig, lost: Arc<AtomicBool>) -> io::Result<Started> {
         server: cfg.server,
         on_seat,
         admit: cfg.admit.clone(),
-        admitting: AtomicUsize::new(0),
+        max: cfg.max.clamp(1, MAX_GUESTS as u8),
+        projector: cfg.projector,
+        at_door: AtomicUsize::new(0),
     });
     let fallback = fallback_for(&cfg.relay);
     let only = format!(
@@ -954,9 +1059,10 @@ async fn start(cfg: NaomiConfig, lost: Arc<AtomicBool>) -> io::Result<Started> {
                 tokio::spawn(sh.clone().reverse_accept(seat, listener));
             }
             (sh.log)(&format!(
-                "wccf0506 host {} (relay {}{only}): guests join on seats 1-{MAX_GUESTS}",
+                "wccf0506 host {} (relay {}{only}): guests join on seats 1-{}",
                 sh.ep.id().fmt_short(),
-                relay_names(&cfg.relay)
+                relay_names(&cfg.relay),
+                sh.max
             ));
             Ok((sh, None))
         }
@@ -978,7 +1084,6 @@ async fn start(cfg: NaomiConfig, lost: Arc<AtomicBool>) -> io::Result<Started> {
                 host: relay_addr(pk, &sh.relay),
                 sh: sh.clone(),
                 link: watch::channel(None).0,
-                seat,
                 lost_after: cfg.lost_after,
                 lost,
             });
@@ -990,14 +1095,14 @@ async fn start(cfg: NaomiConfig, lost: Arc<AtomicBool>) -> io::Result<Started> {
                 ports.join(","),
                 relay_names(&cfg.relay)
             ));
-            let first = join.connect().await.map_err(|e| {
+            let (first, given) = join.connect(seat, false).await.map_err(|e| {
                 io::Error::other(format!(
                     "the host {} did not answer: {e}",
                     id_short(&host_id)
                 ))
             })?;
-            (sh.log)(&format!("link to the host up (seat {seat})"));
-            Ok((sh, Some((join, first, listeners))))
+            (sh.log)(&format!("link to the host up (seat {given})"));
+            Ok((sh, Some((join, first, given, listeners))))
         }
     }
 }
@@ -1010,7 +1115,7 @@ pub fn spawn(cfg: NaomiConfig) -> io::Result<NaomiLink> {
     let flag = stop.clone();
     let lost = Arc::new(AtomicBool::new(false));
     let host_lost = lost.clone();
-    let (tx, rx) = std::sync::mpsc::channel::<io::Result<EndpointId>>();
+    let (tx, rx) = std::sync::mpsc::channel::<io::Result<(EndpointId, u8)>>();
     let thread = std::thread::Builder::new()
         .name("vslink-wccf0506".into())
         .spawn(move || {
@@ -1033,14 +1138,15 @@ pub fn spawn(cfg: NaomiConfig) -> io::Result<NaomiLink> {
                     return;
                 }
             };
-            let _ = tx.send(Ok(*sh.ep.id().as_bytes()));
+            let seat = join.as_ref().map_or(0, |j| j.2);
+            let _ = tx.send(Ok((*sh.ep.id().as_bytes(), seat)));
             rt.block_on(async {
                 match join {
                     None => {
                         tokio::spawn(sh.clone().host());
                     }
-                    Some((j, first, listeners)) => {
-                        tokio::spawn(j.clone().keep(first));
+                    Some((j, first, seat, listeners)) => {
+                        tokio::spawn(j.clone().keep(first, seat));
                         for (port, l) in listeners {
                             tokio::spawn(j.clone().accept(l, port));
                         }
@@ -1054,12 +1160,13 @@ pub fn spawn(cfg: NaomiConfig) -> io::Result<NaomiLink> {
             });
             rt.shutdown_timeout(Duration::from_secs(1));
         })?;
-    let id = rx
+    let (id, seat) = rx
         .recv()
         .map_err(|_| io::Error::other("the wccf0506 tunnel's thread ended at start"))??;
     Ok(NaomiLink {
         handle: Handle::new(stop, thread),
         id,
+        seat,
         lost,
     })
 }

@@ -8,17 +8,21 @@ pub enum ErrorCode {
     Usage,
     /// Host, join: the game folder, or on a host a file of its server, is not there.
     MissingFile,
-    /// Host, join: a WCCF 2005-06 server program already runs on this PC.
+    /// Host, join: a WCCF 2005-06 server program, or this program's own host or join, already runs on this PC.
     AlreadyRunning,
+    /// Host: the lobby holds a live room for this host already.
+    AlreadyHosting,
     /// Host: `wccfd.conf` or `control.conf` cannot be changed for online play.
     Config,
     /// Host, join: a file (EEPROM, key, log, server folder) cannot be read or written.
     Io,
     /// Host: the server program did not start, or ended or stayed silent before it listened.
     ServerStart,
+    /// Host: after `ready`, the server program ended or stopped listening.
+    ServerStopped,
     /// Host, join: the tunnel cannot start on this PC (a game port in use, a bad key file).
     Tunnel,
-    /// Join: another guest holds the seat.
+    /// Join: the host has no free seat for this guest, although the lobby gave one.
     SeatTaken,
     /// Join: the host did not answer, or refused for another reason, before `ready`.
     HostUnreachable,
@@ -28,6 +32,8 @@ pub enum ErrorCode {
     NotInRoom,
     /// Host, join, rooms: the lobby did not answer; on a join also the host could not ask it about this guest.
     LobbyUnreachable,
+    /// Host, join, rooms: too many asks from this address; again in a moment (a join after wrong codes: in 10 minutes).
+    LobbyBusy,
     /// Host, join, rooms: the lobby server does not know the 2005-06 words.
     LobbyOld,
     /// Host, join: the lobby gave an answer that makes no sense here, or lost the host's room before `ready`.
@@ -44,15 +50,18 @@ impl ErrorCode {
             ErrorCode::Usage => "usage",
             ErrorCode::MissingFile => "missing_file",
             ErrorCode::AlreadyRunning => "already_running",
+            ErrorCode::AlreadyHosting => "already_hosting",
             ErrorCode::Config => "config",
             ErrorCode::Io => "io",
             ErrorCode::ServerStart => "server_start",
+            ErrorCode::ServerStopped => "server_stopped",
             ErrorCode::Tunnel => "tunnel",
             ErrorCode::SeatTaken => "seat_taken",
             ErrorCode::HostUnreachable => "host_unreachable",
             ErrorCode::HostLost => "host_lost",
             ErrorCode::NotInRoom => "not_in_room",
             ErrorCode::LobbyUnreachable => "lobby_unreachable",
+            ErrorCode::LobbyBusy => "lobby_busy",
             ErrorCode::LobbyOld => "lobby_old",
             ErrorCode::Lobby => "lobby",
             ErrorCode::RoomFull => "room_full",

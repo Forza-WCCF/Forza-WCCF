@@ -33,6 +33,7 @@ use vslink::room;
 const FAKE_ENV: &str = "WCCF_FAKE_SERVER";
 const CHILD_ENV: &str = "WCCF_FAKE_CHILD";
 const NO_CHILD_ENV: &str = "WCCF_FAKE_NO_CHILD";
+const CLOSE_PORT: &[u8] = b"close-port";
 const BIN: &str = env!("CARGO_BIN_EXE_wccf0506-link");
 
 /// Holds a dedicated loopback port so the tests that use the fixed control ports (59101, 59102) run one at a time
@@ -69,13 +70,23 @@ fn start() {
     let listener =
         TcpListener::bind((Ipv4Addr::UNSPECIFIED, 59101)).expect("fake server bind 59101");
     // The fake server echoes bytes on 59101: a round trip through the tunnel reaches it from the guest's seat.
+    // [`CLOSE_PORT`] ends the listener alone, as when control.exe crashes and wccfd.exe stays.
+    static CLOSED: AtomicBool = AtomicBool::new(false);
     thread::spawn(move || {
         for mut c in listener.incoming().flatten() {
+            if CLOSED.load(Ordering::Relaxed) {
+                return;
+            }
             thread::spawn(move || {
                 let mut b = [0u8; 1024];
                 loop {
                     match c.read(&mut b) {
                         Ok(0) | Err(_) => return,
+                        Ok(n) if &b[..n] == CLOSE_PORT => {
+                            CLOSED.store(true, Ordering::Relaxed);
+                            let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, 59101));
+                            return;
+                        }
                         Ok(n) => {
                             if c.write_all(&b[..n]).is_err() {
                                 return;
@@ -841,7 +852,8 @@ fn rooms_host_two_guests_by_id_and_code_round_trip_and_stop() {
 }
 
 /// Acceptance 4: the desk restarts during a run (a forwarder keeps the host's `--lobby` address). The guest's
-/// tunnel stays up and carries bytes; the host makes a new room and prints its `room` line; stop closes it.
+/// tunnel stays up and carries bytes; the host makes a new room and prints its `room` line; stop closes it. A new
+/// guest gets in after it, although the new desk names the seat the first guest still holds.
 #[test]
 fn desk_restart_keeps_guests_and_makes_a_new_room() {
     let _lock = lock_fixed_ports();
@@ -856,7 +868,7 @@ fn desk_restart_keeps_guests_and_makes_a_new_room() {
         &dir,
         &key,
         proxy_addr,
-        2,
+        3,
         &[
             "--relay-url",
             relay.url.as_str(),
@@ -913,8 +925,24 @@ fn desk_restart_keeps_guests_and_makes_a_new_room() {
         "{rooms}"
     );
 
+    let c_key = g_dir.join("late.key");
+    let own = naomi::own_id(&c_key).unwrap();
+    let late = room::join_room(proxy_addr, &new_code, &own).unwrap();
+    assert_eq!(late.seat, 1, "the new desk knows no guest yet");
+    let late = spawn_guest(
+        &relay,
+        late.host,
+        late.seat,
+        Ipv4Addr::new(127, 0, 0, 3),
+        &c_key,
+        Arc::new(|_: &str| {}),
+    );
+    wait_guest_joined(&host, &[2], Duration::from_secs(30));
+    echo_round_trip(Ipv4Addr::new(127, 0, 0, 3), b"late");
+    echo_round_trip(Ipv4Addr::new(127, 0, 0, 2), b"still");
+
     stop_and_check(&mut host);
-    drop(guest);
+    drop((guest, late));
     eventually(
         "fake server and child ended",
         Duration::from_secs(10),
@@ -1099,6 +1127,127 @@ fn host_stop_ends_in_time_when_the_lobby_hangs() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn relay_args(relay: &common::Relay) -> [&str; 4] {
+    [
+        "--relay-url",
+        &relay.url,
+        "--relay-ca",
+        relay.ca_pem.to_str().unwrap(),
+    ]
+}
+
+/// A guest of a two-player room asks for seat 5: refused, the host serves its room's seats only. Port 59102 (the
+/// projector's, which `Projector 0` leaves unused) is not forwarded either.
+#[test]
+fn a_room_host_serves_only_its_seats_and_ports() {
+    let _lock = lock_fixed_ports();
+    let d = desk();
+    let relay = common::relay("max");
+    let dir = temp_game("max");
+    write_fake_game(&dir);
+    let online = dir.join("online");
+    let mut host = HostProc::spawn_args(
+        &dir,
+        &online.join("host.key"),
+        d.addr(),
+        2,
+        &relay_args(&relay),
+    );
+    let ready = host.next_event(Duration::from_secs(90));
+    assert_eq!(ready["event"], "ready", "{ready}");
+    let key = online.join("guest.key");
+    let own = naomi::own_id(&key).unwrap();
+    let joined = room::join_room(d.addr(), ready["room"].as_str().unwrap(), &own).unwrap();
+    let guest = |seat| {
+        let role = Role::Join {
+            host: joined.host,
+            seat,
+        };
+        let mut cfg = NaomiConfig::public(role, key.clone(), Arc::new(|_: &str| {}));
+        cfg.relay = relay.map.clone();
+        cfg.ca = Some(CaTlsConfig::insecure_skip_verify());
+        cfg.relay_only = true;
+        cfg.local = Ipv4Addr::new(127, 0, 0, 2);
+        naomi::spawn(cfg)
+    };
+    let refused = guest(5).err().expect("seat 5 of a two-player room");
+    assert!(refused.to_string().contains("bad seat"), "{refused}");
+
+    let guest = guest(joined.seat).unwrap();
+    echo_round_trip(Ipv4Addr::new(127, 0, 0, 2), b"seat-one");
+    let mut c = TcpStream::connect((Ipv4Addr::new(127, 0, 0, 2), 59102)).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    assert!(matches!(c.read(&mut [0u8; 1]), Ok(0)), "59102 is open");
+
+    stop_and_check(&mut host);
+    drop(guest);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The program is killed and HOST pressed again at once, three times over: each start gets its room, under a tunnel id
+/// no old guest knows, and the dead rooms are gone from the list.
+#[test]
+fn host_works_at_once_after_a_crash_with_a_new_id() {
+    let _lock = lock_fixed_ports();
+    let d = desk();
+    let dir = temp_game("crash");
+    write_fake_game(&dir);
+    let key = dir.join("online").join("host.key");
+    let own = naomi::own_id(&dir.join("online").join("guest.key")).unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let mut host = HostProc::spawn(&dir, &key, d.addr());
+        let ready = host.next_event(Duration::from_secs(90));
+        assert_eq!(ready["event"], "ready", "{ready}");
+        let joined = room::join_room(d.addr(), ready["room"].as_str().unwrap(), &own).unwrap();
+        assert!(!ids.contains(&joined.host), "the same tunnel id again");
+        ids.push(joined.host);
+        assert_eq!(lobby::fetch_0506(d.addr()).unwrap().arcades.len(), 1);
+        host.child.kill().unwrap();
+        host.wait(Duration::from_secs(15));
+        eventually("the server ended", Duration::from_secs(10), || {
+            !listening(59101) && !listening(59102)
+        });
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The game server ends after `ready`: wccfd.exe as a whole, or only control.exe's port. The Hub hears
+/// `server_stopped`, the program exits 2 and the room is closed.
+#[test]
+fn host_reports_a_server_that_ends_after_ready() {
+    let _lock = lock_fixed_ports();
+    let d = desk();
+    let dir = temp_game("server-ends");
+    write_fake_game(&dir);
+    let key = dir.join("online").join("host.key");
+    for whole in [true, false] {
+        let mut host = HostProc::spawn(&dir, &key, d.addr());
+        let ready = host.next_event(Duration::from_secs(90));
+        assert_eq!(ready["event"], "ready", "{ready}");
+        if whole {
+            for p in forza::procs::snapshot() {
+                if p.name.eq_ignore_ascii_case("wccfd.exe") {
+                    forza::procs::kill(p.pid);
+                }
+            }
+        } else {
+            let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, 59101)).unwrap();
+            c.write_all(CLOSE_PORT).unwrap();
+        }
+        let err = host.next_event(Duration::from_secs(10));
+        assert_eq!(err["event"], "error", "{err}");
+        assert_eq!(err["code"], "server_stopped", "{err}");
+        let (status, _) = host.wait(Duration::from_secs(20));
+        assert_eq!(status.code(), Some(2), "{status:?}");
+        assert!(lobby::fetch_0506(d.addr()).unwrap().arcades.is_empty());
+        eventually("the server ended", Duration::from_secs(10), || {
+            !listening(59101) && !listening(59102)
+        });
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// A game folder in Japanese, and one with a space: the server's configs name its folder as `./`, so no letter of it
 /// has to survive the configs' encoding.
 #[test]
@@ -1124,4 +1273,51 @@ fn a_host_in_any_folder_writes_relative_config_paths() {
         assert!(has(&control, "VarDir\t\t\t\t./"), "{control}");
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+/// A desk whose every answer is `answer`; it counts the questions.
+fn stub_desk(answer: &'static [u8]) -> (SocketAddr, Arc<Mutex<Vec<Instant>>>) {
+    let stub = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = stub.local_addr().unwrap();
+    let asked: Arc<Mutex<Vec<Instant>>> = Arc::default();
+    let seen = asked.clone();
+    thread::spawn(move || {
+        for mut c in stub.incoming().flatten() {
+            let mut b = [0u8; 256];
+            let _ = c.read(&mut b);
+            seen.lock().unwrap().push(Instant::now());
+            let _ = c.write_all(answer);
+        }
+    });
+    (addr, asked)
+}
+
+/// The desk's `ERR` words keep their meaning: a busy desk is asked for the rooms once more after its 2 s, then
+/// `lobby_busy`; another live room of this host is `already_hosting`; only an unknown word is `lobby_old`.
+#[test]
+fn desk_errors_have_their_own_codes() {
+    let _lock = lock_fixed_ports();
+    let rooms = |addr: SocketAddr| {
+        let out = Command::new(BIN)
+            .args(["rooms", "--lobby", &addr.to_string()])
+            .output()
+            .unwrap();
+        error_code(&out)
+    };
+    let (busy, asked) = stub_desk(b"ERR slow\n");
+    assert_eq!(rooms(busy), "lobby_busy");
+    {
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 2);
+        assert!(asked[1] - asked[0] >= Duration::from_secs(2));
+    }
+    assert_eq!(rooms(stub_desk(b"ERR edition\n").0), "lobby_old");
+
+    let dir = temp_game("desk-errors");
+    write_fake_game(&dir);
+    let key = dir.join("online").join("host.key");
+    let host = HostProc::spawn(&dir, &key, stub_desk(b"ERR host\n").0);
+    let err = host.next_event(Duration::from_secs(90));
+    assert_eq!(err["code"], "already_hosting", "{err}");
+    let _ = fs::remove_dir_all(&dir);
 }

@@ -17,25 +17,30 @@
 //!
 //! With `--game`, stdout is one JSON object per line and closing stdin stops everything the program started:
 //!
-//!     host: makes DIR\online\server\ from DIR\wccf\, starts `wccfd.exe start` (hidden, in a kill-on-close job with
-//!           control.exe and match.exe), writes DIR\data\wccf420e.zip.eeprom when missing, makes a 2005-06 room at the
+//!     host: makes DIR\online\server\ from DIR\wccf\, starts `wccfd.exe start` (its windows hidden, in a kill-on-close
+//!           job with control.exe and match.exe), writes DIR\data\wccf420e.zip.eeprom when missing, makes a 2005-06 room at the
 //!           lobby once control.exe listens on 59101 (`CREATE 0506`, MAX = players - 1, public unless `--private`;
-//!           the tunnel admits only the guests the room names), starts the tunnel, and prints
+//!           the tunnel, under an id made for this start, admits only the guests the room names, on the room's seats),
+//!           starts the tunnel, and prints
 //!           `{"event":"ready","node":10,"server":"127.0.0.1","room":"..","code":".."}`.
 //!     join (--room ID | --code CODE): writes the EEPROM when missing, takes a seat (`JOIN 0506`, then `SHOP` with
-//!           this PC's tunnel id), starts the tunnel and prints `{"event":"ready","node":10+seat,"server":"127.0.0.1"}`.
+//!           this PC's tunnel id), starts the tunnel and prints `{"event":"ready","node":10+seat,"server":"127.0.0.1"}`
+//!           with the seat the host gave, which may be another than the lobby's.
 //!     both: `{"event":"guest","seat":N,"state":"joined"|"left"}` on a host as guests take and leave seats,
 //!           `{"event":"room","room":"..","code":".."}` when the lobby lost the host's room and a new one was made,
 //!           `{"event":"stopped"}` after a normal stop (exit 0), and
 //!           `{"event":"error","code":"...","message":"..."}` (exit 2); the codes: `vslink::error_code`.
+//!
+//! One `--game` program runs per key folder: it holds `wccf0506-link.ticket` there, with its room's ticket. A crash leaves
+//! the ticket, and the next start gives it back, so the old room or seat is free at once.
 //!
 //! If this program is killed, Windows closes the job and ends the server program and its children.
 
 use forza::online::lobby;
 use forza::service::Log;
 use serde_json::json;
-use std::fs::OpenOptions;
-use std::io::{Read, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -185,19 +190,17 @@ fn game_error(code: ErrorCode, message: impl Into<String>) -> String {
     message
 }
 
-/// The log file next to the key.
-fn log_path(key: &Path) -> PathBuf {
-    let dir = key
-        .parent()
+/// The folder of the key, for the log and the ticket.
+fn key_dir(key: &Path) -> &Path {
+    key.parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    dir.join("wccf0506-link.log")
+        .unwrap_or_else(|| Path::new("."))
 }
 
 /// A line log appended to `wccf0506-link.log` beside the key; write errors are ignored so a full disk cannot stop the
 /// tunnel.
 fn file_log(key: &Path) -> Result<Log, String> {
-    let path = log_path(key);
+    let path = key_dir(key).join("wccf0506-link.log");
     let file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -208,6 +211,62 @@ fn file_log(key: &Path) -> Result<Log, String> {
         let mut f = file.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = writeln!(f, "{s}");
     }))
+}
+
+/// `wccf0506-link.ticket` beside the key, held (locked) while a `--game` command runs: it keeps a second one out, and
+/// after a crash it has the lobby ticket to give back.
+#[derive(Clone)]
+struct TicketFile(Arc<File>);
+
+impl TicketFile {
+    /// None: another program holds it.
+    fn open(key: &Path) -> std::io::Result<Option<TicketFile>> {
+        std::fs::create_dir_all(key_dir(key))?;
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(key_dir(key).join("wccf0506-link.ticket"))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(TicketFile(Arc::new(file)))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+
+    /// Gives back the ticket a crashed run left: its room closes, or its seat is free.
+    fn release_old(&self, lobby: SocketAddr) {
+        let mut old = String::new();
+        let _ = (&*self.0).take(64).read_to_string(&mut old);
+        if !old.is_empty() && old.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            let _ = lobby::release(lobby, &old);
+        }
+        self.set("");
+    }
+
+    /// Best effort: without it a crash only costs the wait for the lease.
+    fn set(&self, ticket: &str) {
+        let mut file = &*self.0;
+        let _ = file.set_len(0);
+        let _ = file.rewind();
+        let _ = file.write_all(ticket.as_bytes());
+    }
+}
+
+/// [`TicketFile::open`], or the error event.
+fn hold_ticket_file(key: &Path) -> Result<TicketFile, String> {
+    match TicketFile::open(key) {
+        Ok(Some(file)) => Ok(file),
+        Ok(None) => Err(game_error(
+            ErrorCode::AlreadyRunning,
+            "wccf0506-link already hosts or joins on this PC",
+        )),
+        Err(e) => Err(game_error(
+            ErrorCode::Io,
+            format!("{}: wccf0506-link.ticket: {e}", key_dir(key).display()),
+        )),
+    }
 }
 
 fn wait_stop() {
@@ -267,14 +326,8 @@ fn tunnel_error_code(message: &str) -> ErrorCode {
 /// `rooms [--lobby HOST:PORT]`: the public WCCF 2005-06 rooms as one JSON line.
 fn rooms_command(args: &[String]) -> Result<(), String> {
     let addr = lobby_addr_arg(args)?;
-    let lobby = lobby::fetch_0506(addr).map_err(|e| {
-        if e.starts_with("ERR") {
-            game_error(ErrorCode::LobbyOld, e)
-        } else {
-            game_error(ErrorCode::LobbyUnreachable, e)
-        }
-    })?;
-    let rooms: Vec<serde_json::Value> = room::room_rows(&lobby)
+    let rooms: Vec<serde_json::Value> = room::list_rooms(addr)
+        .map_err(room_error)?
         .into_iter()
         .map(|r| {
             json!({
@@ -285,7 +338,7 @@ fn rooms_command(args: &[String]) -> Result<(), String> {
             })
         })
         .collect();
-    print_event(json!({"event": "rooms", "rooms": rooms}));
+    print_line(&json!({"event": "rooms", "rooms": rooms}).to_string());
     Ok(())
 }
 
@@ -403,8 +456,17 @@ fn host_game(args: &[String]) -> Result<(), String> {
             format!("a WCCF 2005-06 server already runs: {procs}"),
         ));
     }
+    if naomi_host::control_listening() {
+        // it would pass for our own server below
+        return Err(game_error(
+            ErrorCode::AlreadyRunning,
+            format!("port {} is in use", naomi_host::CONTROL_PORT),
+        ));
+    }
+    let ticket_file = hold_ticket_file(&key)?;
     stop_on_stdin_eof();
     let lobby = lobby_addr_arg(args)?;
+    ticket_file.release_old(lobby);
     if let Err(e) = naomi_host::ensure_eeprom(&game) {
         return Err(game_error(
             ErrorCode::Io,
@@ -414,9 +476,9 @@ fn host_game(args: &[String]) -> Result<(), String> {
             ),
         ));
     }
-    let own = naomi::own_id(&key)
-        .map_err(|e| game_error(ErrorCode::Io, format!("{}: {e}", key.display())))?;
-    let host_id = naomi::id_text(&own);
+    // a new id at each start: nobody who knew the last one can hold a room or a connection under it
+    let secret = naomi::SecretKey::generate();
+    let host_id = naomi::id_text(secret.public().as_bytes());
     let log = file_log(&key).map_err(|e| game_error(ErrorCode::Io, e))?;
     let server = match naomi_host::prepare_server(&game, players, &STOP) {
         Ok(server) => server,
@@ -433,6 +495,9 @@ fn host_game(args: &[String]) -> Result<(), String> {
     apply_relay(&mut cfg, args).map_err(|e| game_error(ErrorCode::Usage, e))?;
     cfg.delay = delay_knob(std::env::var("VSLINK_DELAY_MS").ok().as_deref()) / 2;
     cfg.on_seat = Some(seat_hook());
+    cfg.secret = Some(secret);
+    cfg.max = max;
+    cfg.projector = false;
     let job =
         Job::new().map_err(|e| game_error(ErrorCode::ServerStart, format!("the job: {e}")))?;
     let wccfd = server.join("wccfd.exe");
@@ -463,6 +528,7 @@ fn host_game(args: &[String]) -> Result<(), String> {
                 ),
             ));
         }
+        naomi_host::hide_server_windows();
         if naomi_host::control_listening() {
             break;
         }
@@ -478,8 +544,10 @@ fn host_game(args: &[String]) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let on_room: RoomHook = Arc::new(|id: &str, code: &str| {
-        print_event(json!({"event": "room", "room": id, "code": code}));
+    let new_ticket = ticket_file.clone();
+    let on_room: RoomHook = Arc::new(move |room| {
+        new_ticket.set(&room.ticket);
+        print_event(json!({"event": "room", "room": room.id, "code": room.code}));
     });
     let host_room = match HostRoom::open(lobby, &host_id, max, public, &name, log, on_room) {
         Ok(room) => room,
@@ -491,10 +559,14 @@ fn host_game(args: &[String]) -> Result<(), String> {
             return Err(game_error(code, message));
         }
     };
+    if let Some(room) = host_room.current() {
+        ticket_file.set(&room.ticket);
+    }
     if STOP.load(Ordering::Relaxed) {
         drop(host_room);
         drop(child);
         drop(job);
+        ticket_file.set("");
         return Ok(());
     }
     cfg.admit = Some(host_room.admit());
@@ -507,7 +579,7 @@ fn host_game(args: &[String]) -> Result<(), String> {
             return Err(game_error(ErrorCode::Tunnel, format!("the tunnel: {e}")));
         }
     };
-    let Some((room_id, room_code)) = host_room.current() else {
+    let Some(made) = host_room.current() else {
         drop(host_room);
         drop(link);
         drop(child);
@@ -521,16 +593,44 @@ fn host_game(args: &[String]) -> Result<(), String> {
         "event": "ready",
         "node": 10,
         "server": "127.0.0.1",
-        "room": room_id,
-        "code": room_code,
+        "room": made.id,
+        "code": made.code,
     }));
-    wait_stop();
+    let mut silent = 0;
+    let mut look_at = Instant::now() + Duration::from_secs(1);
+    let mut ended = None;
+    while ended.is_none() && !STOP.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(100));
+        if Instant::now() < look_at {
+            continue;
+        }
+        look_at = Instant::now() + Duration::from_secs(1);
+        naomi_host::hide_server_windows();
+        silent = if naomi_host::control_listening() {
+            0
+        } else {
+            silent + 1
+        };
+        let why = match child.try_wait() {
+            Ok(Some(status)) => format!("wccfd ended ({status})"),
+            _ if silent >= 2 => {
+                format!(
+                    "control.exe no longer listens on {}",
+                    naomi_host::CONTROL_PORT
+                )
+            }
+            _ => continue,
+        };
+        // said before the clean-up, which may wait for the lobby
+        ended = Some(game_error(ErrorCode::ServerStopped, why));
+    }
     // the tunnel first: its close tells the guests at once, while the lobby may take its time over the room
     drop(link);
     drop(child);
     drop(job);
     drop(host_room);
-    Ok(())
+    ticket_file.set("");
+    ended.map_or(Ok(()), Err)
 }
 
 fn join_game(args: &[String]) -> Result<(), String> {
@@ -577,6 +677,7 @@ fn join_game(args: &[String]) -> Result<(), String> {
             format!("a WCCF 2005-06 server already runs: {procs}"),
         ));
     }
+    let ticket_file = hold_ticket_file(&key)?;
     stop_on_stdin_eof();
     if let Err(e) = naomi_host::ensure_eeprom(&game) {
         return Err(game_error(
@@ -590,21 +691,24 @@ fn join_game(args: &[String]) -> Result<(), String> {
     let own = naomi::own_id(&key)
         .map_err(|e| game_error(ErrorCode::Io, format!("{}: {e}", key.display())))?;
     let log = file_log(&key).map_err(|e| game_error(ErrorCode::Io, e))?;
-    let (role, seat_no, joined) = if let Some((host, seat)) = direct {
-        (Role::Join { host, seat }, seat, None)
+    let (role, joined) = if let Some((host, seat)) = direct {
+        (Role::Join { host, seat }, None)
     } else {
         let lobby = lobby_addr_arg(args)?;
         let selector = room_text.or(code_text).unwrap_or_default();
+        ticket_file.release_old(lobby);
         let joined = room::join_room(lobby, selector, &own).map_err(room_error)?;
+        ticket_file.set(&joined.ticket);
         if STOP.load(Ordering::Relaxed) {
             let _ = lobby::release(lobby, &joined.ticket);
+            ticket_file.set("");
             return Ok(());
         }
         let role = Role::Join {
             host: joined.host,
             seat: joined.seat,
         };
-        (role, joined.seat, Some((lobby, joined.ticket)))
+        (role, Some((lobby, joined.ticket)))
     };
     let mut cfg = NaomiConfig::public(role, key, log.clone());
     apply_relay(&mut cfg, args).map_err(|e| game_error(ErrorCode::Usage, e))?;
@@ -625,17 +729,22 @@ fn join_game(args: &[String]) -> Result<(), String> {
         other => {
             if let Some((addr, ticket)) = &joined {
                 let _ = lobby::release(*addr, ticket);
+                ticket_file.set("");
             }
             let Some(Err(e)) = other else {
                 return Ok(());
             };
             let message = format!("the tunnel: {e}");
-            let code = tunnel_error_code(&message);
+            let code = if e.kind() == ErrorKind::AddrInUse {
+                ErrorCode::AlreadyRunning // the game ports: another join or server on this PC
+            } else {
+                tunnel_error_code(&message)
+            };
             return Err(game_error(code, message));
         }
     };
     let beat = joined.map(|(addr, ticket)| Beat::start(addr, ticket, log));
-    print_event(json!({"event": "ready", "node": 10 + seat_no, "server": "127.0.0.1"}));
+    print_event(json!({"event": "ready", "node": 10 + link.seat, "server": "127.0.0.1"}));
     let mut lost = None;
     while lost.is_none() && !STOP.load(Ordering::Relaxed) {
         if link.host_lost() {
@@ -647,6 +756,7 @@ fn join_game(args: &[String]) -> Result<(), String> {
     }
     if let Some(beat) = beat {
         beat.release();
+        ticket_file.set("");
     }
     drop(link);
     if let Some(message) = lost {
@@ -700,8 +810,12 @@ fn run(args: &[String]) -> Result<(), String> {
                 .ok_or_else(|| format!("--host {host_text}: not an endpoint id"))?;
             let seat = seat(args)?;
             on_stop();
-            let _link = naomi::spawn(cfg(Role::Join { host, seat })?)
+            let link = naomi::spawn(cfg(Role::Join { host, seat })?)
                 .map_err(|e| format!("the tunnel: {e}"))?;
+            if link.seat != seat {
+                // nothing prints the node here, so a game started for `seat` would run as another's
+                return Err(format!("the host refused seat {seat}: seat in use"));
+            }
             wait_stop();
             Ok(())
         }
@@ -777,8 +891,21 @@ mod tests {
             RoomError::Old("ERR say WANT".into()).code(),
             ErrorCode::LobbyOld
         );
+        assert_eq!(RoomError::Busy.code(), ErrorCode::LobbyBusy);
+        assert_eq!(RoomError::Hosting.code(), ErrorCode::AlreadyHosting);
         assert_eq!(RoomError::Full.code(), ErrorCode::RoomFull);
         assert_eq!(RoomError::Closed.code(), ErrorCode::RoomClosed);
         assert_eq!(RoomError::Other("x".into()).code(), ErrorCode::Lobby);
+    }
+
+    #[test]
+    fn one_program_holds_the_ticket_file() {
+        let dir = std::env::temp_dir().join(format!("vslink_ticket_{}", std::process::id()));
+        let key = dir.join("link.key");
+        let first = TicketFile::open(&key).unwrap().expect("free");
+        assert!(TicketFile::open(&key).unwrap().is_none());
+        drop(first);
+        assert!(TicketFile::open(&key).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -164,10 +164,10 @@ fn setup(name: &str) -> Setup {
         true,
         "Sala Room",
         log.clone(),
-        Arc::new(|_, _| {}),
+        Arc::new(|_| {}),
     )
     .unwrap();
-    let (room_id, code) = room.current().expect("room made");
+    let made = room.current().expect("room made");
     let echo = Echo::start(SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), 59101)));
     let mut cfg = NaomiConfig::public(Role::Host, host_key, log);
     cfg.relay = relay.map.clone();
@@ -185,8 +185,8 @@ fn setup(name: &str) -> Setup {
         addr,
         dir,
         host_id_text,
-        room_id,
-        code,
+        room_id: made.id,
+        code: made.code,
         logs,
     }
 }
@@ -626,5 +626,53 @@ fn join_binary_stops_during_the_start() {
     let (status, _) = guest.wait(Duration::from_secs(5));
     assert!(status.success(), "{status:?}");
     assert_eq!(seats(&s), 0);
+    let _ = fs::remove_dir_all(&game);
+}
+
+/// A guest that gave its seat back is a stranger again: with the host's id alone it does not come back in.
+#[test]
+fn a_guest_that_left_the_room_is_refused() {
+    let _lock = lock_fixed_ports();
+    let s = setup("left");
+    let game = temp_path("left-game");
+    fs::create_dir_all(&game).unwrap();
+    let key = s.dir.join("guest.key");
+    let mut guest = ChildProc::spawn(join_command(&s, &game, &key, &["--room", &s.room_id]));
+    let ready = guest.next_event(Duration::from_secs(30));
+    assert_eq!(ready["event"], "ready", "{ready}");
+    guest.close_stdin();
+    let (status, _) = guest.wait(Duration::from_secs(30));
+    assert!(status.success(), "{status:?}");
+
+    let direct = ["--host", &s.host_id_text, "--seat", "1"];
+    let guest = ChildProc::spawn(join_command(&s, &game, &key, &direct));
+    let err = guest.next_event(Duration::from_secs(30));
+    assert_eq!(err["event"], "error", "{err}");
+    assert_eq!(err["code"], "not_in_room", "{err}");
+    let _ = fs::remove_dir_all(&game);
+}
+
+/// The join program is killed in a two-player room and started again at once: its old ticket is given back first, so
+/// the one guest seat is free for it.
+#[test]
+fn join_binary_gets_its_seat_back_after_a_crash() {
+    let _lock = lock_fixed_ports();
+    let s = setup("rejoin");
+    let own = naomi::own_id(&s.dir.join("other.key")).unwrap();
+    room::join_room(s.addr, &s.room_id, &own).unwrap(); // the room's other guest seat
+    let game = temp_path("rejoin-game");
+    fs::create_dir_all(&game).unwrap();
+    let key = s.dir.join("guest.key");
+    let guest = ChildProc::spawn(join_command(&s, &game, &key, &["--room", &s.room_id]));
+    let ready = guest.next_event(Duration::from_secs(30));
+    assert_eq!(ready["node"], 12, "{ready}");
+    drop(guest); // killed
+    let mut guest = ChildProc::spawn(join_command(&s, &game, &key, &["--room", &s.room_id]));
+    let ready = guest.next_event(Duration::from_secs(30));
+    assert_eq!(ready["event"], "ready", "{ready}");
+    assert_eq!(ready["node"], 12, "{ready}");
+    echo_at(Ipv4Addr::LOCALHOST, b"again");
+    guest.close_stdin();
+    guest.wait(Duration::from_secs(30));
     let _ = fs::remove_dir_all(&game);
 }

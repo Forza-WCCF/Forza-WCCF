@@ -2,16 +2,17 @@
 //! `wccf0506-link join --game --room/--code` makes (`JOIN 0506`, `SHOP`), smaller than the Launcher's `HostRoom`
 //! because this program has one room and no window. The host's tunnel admits only the guests the room names: at each
 //! guest connection the room's worker asks the desk (`SHOP` with the host's ticket), at most once a second shared by
-//! waiting guests; a guest already admitted stays. A lost room (`GONE`) leaves the running game and its guests alone:
+//! waiting guests; a guest already admitted stays, and comes back within [`LOST_AFTER`] of a broken link; one that
+//! left, or lost its link for longer, must be on the desk's list again. A lost room (`GONE`) leaves the running game and its guests alone:
 //! the worker makes a new room (`CREATE 0506`) at once, then every [`RETRY_EVERY`] seconds until it works, and reports
 //! it through the room hook.
 
 use crate::core::EndpointId;
 use crate::error_code::ErrorCode;
-use crate::naomi::{self, Admit, Verdict};
+use crate::naomi::{self, Admit, Door, LOST_AFTER, Verdict};
 use forza::online::lobby::{self, Created, Lobby, Peers, Reserved};
 use forza::service::Log;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fmt;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -85,7 +86,11 @@ pub fn lobby_addr(text: &str) -> Result<SocketAddr, LobbyAddrError> {
 pub enum RoomError {
     /// The desk did not answer (or no address).
     Unreachable(String),
-    /// The desk answered `ERR` to the 2005-06 word: a desk from before the room words, or a word error.
+    /// `ERR slow`: too many asks from this address.
+    Busy,
+    /// `ERR host`: the desk holds a live room for this tunnel id.
+    Hosting,
+    /// Any other `ERR` to the 2005-06 word: a desk from before the room words, or a word error.
     Old(String),
     /// Every guest seat is taken (`FULL`), or on create the desk holds too many rooms.
     Full,
@@ -100,6 +105,8 @@ impl RoomError {
     pub fn code(&self) -> ErrorCode {
         match self {
             RoomError::Unreachable(_) => ErrorCode::LobbyUnreachable,
+            RoomError::Busy => ErrorCode::LobbyBusy,
+            RoomError::Hosting => ErrorCode::AlreadyHosting,
             RoomError::Old(_) => ErrorCode::LobbyOld,
             RoomError::Full => ErrorCode::RoomFull,
             RoomError::Closed => ErrorCode::RoomClosed,
@@ -111,6 +118,8 @@ impl RoomError {
     pub fn message(&self) -> &str {
         match self {
             RoomError::Unreachable(e) | RoomError::Old(e) | RoomError::Other(e) => e,
+            RoomError::Busy => "ERR slow",
+            RoomError::Hosting => "ERR host",
             RoomError::Full => "the room is full",
             RoomError::Closed => "the room is closed",
         }
@@ -124,11 +133,25 @@ impl fmt::Display for RoomError {
 }
 
 fn classify(e: String) -> RoomError {
-    if e.starts_with("ERR") {
-        RoomError::Old(e)
-    } else {
-        RoomError::Unreachable(e)
+    match e.as_str() {
+        "ERR slow" => RoomError::Busy,
+        "ERR host" => RoomError::Hosting,
+        _ if e.starts_with("ERR") => RoomError::Old(e),
+        _ => RoomError::Unreachable(e),
     }
+}
+
+/// `LOBBY 2005-06`: the public rooms. The desk answers an address once in 2 s: a busy one is asked once more.
+pub fn list_rooms(addr: SocketAddr) -> Result<Vec<RoomRow>, RoomError> {
+    let ask = || lobby::fetch_0506(addr).map_err(classify);
+    let lobby = match ask() {
+        Err(RoomError::Busy) => {
+            thread::sleep(Duration::from_millis(2100));
+            ask()
+        }
+        answer => answer,
+    }?;
+    Ok(room_rows(&lobby))
 }
 
 /// A 2005-06 room made at the desk.
@@ -223,24 +246,32 @@ pub fn room_rows(lobby: &Lobby) -> Vec<RoomRow> {
         .collect()
 }
 
-/// Called when the room's worker made a new room after the desk lost the old one: `(room id, code)`.
-pub type RoomHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
+/// Called when the room's worker made a new room after the desk lost the old one.
+pub type RoomHook = Arc<dyn Fn(&CreatedRoom) + Send + Sync>;
 
-#[derive(Clone, Debug)]
-struct Current {
-    id: String,
-    code: String,
-    ticket: String,
+/// A guest this host let in.
+#[derive(Default)]
+struct Admitted {
+    /// Its connections now (two for a moment, when a new one replaces the old).
+    open: u32,
+    /// After a broken link: until when it may come back without the desk's word.
+    until: Option<Instant>,
+}
+
+impl Admitted {
+    fn stays(&self) -> bool {
+        self.open > 0 || self.until.is_some_and(|t| Instant::now() < t)
+    }
 }
 
 /// What the room's worker and its tunnel's admit rule share.
 #[derive(Default)]
 struct RoomState {
-    current: Option<Current>,
+    current: Option<CreatedRoom>,
     /// The guests the desk named last.
     guests: Vec<String>,
     /// Guests this host admitted; kept across a lost room so they stay.
-    admitted: HashSet<String>,
+    admitted: HashMap<String, Admitted>,
     /// Answers from the desk so far; a guest at the door waits for one asked after it came.
     asked: u64,
     /// A guest is waiting: ask now.
@@ -277,11 +308,7 @@ impl HostRoom {
         let made = create_room(addr, host_id, max, public, name)?;
         let state: Arc<(Mutex<RoomState>, Condvar)> = Arc::new((
             Mutex::new(RoomState {
-                current: Some(Current {
-                    id: made.id.clone(),
-                    code: made.code.clone(),
-                    ticket: made.ticket.clone(),
-                }),
+                current: Some(made.clone()),
                 ..RoomState::default()
             }),
             Condvar::new(),
@@ -311,10 +338,10 @@ impl HostRoom {
         })
     }
 
-    /// The room's id and code right now, when it has one.
-    pub fn current(&self) -> Option<(String, String)> {
+    /// The room right now, when the desk has one.
+    pub fn current(&self) -> Option<CreatedRoom> {
         let st = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
-        st.current.as_ref().map(|c| (c.id.clone(), c.code.clone()))
+        st.current.clone()
     }
 
     /// Whether the desk currently holds no room for this host.
@@ -326,48 +353,77 @@ impl HostRoom {
             .lost
     }
 
-    /// The tunnel's admit rule: a guest this host admitted before, or one the desk names in its room. One not on the
-    /// last list waits (at most [`ADMIT_WAIT`]) for an answer the worker asked after it came; a fresh list without it,
-    /// or a lost room: not in the room. No fresh answer in time: no answer (the guest is refused
-    /// `lobby_unreachable`).
+    /// The tunnel's admit rule: a guest that is here already or whose link broke less than [`LOST_AFTER`] ago, or one
+    /// the desk names in its room. One not on the last list waits (at most [`ADMIT_WAIT`]) for an answer the worker
+    /// asked after it came; a fresh list without it, or a lost room: not in the room. No fresh answer in time: no answer
+    /// (the guest is refused `lobby_unreachable`).
     pub fn admit(&self) -> Admit {
-        let state = self.state.clone();
-        Arc::new(move |id: &EndpointId| {
-            let id = naomi::id_text(id);
-            let (lock, cv) = &*state;
-            let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            if st.admitted.contains(&id) {
-                return Verdict::In;
+        Arc::new(RoomDoor(self.state.clone()))
+    }
+}
+
+struct RoomDoor(Arc<(Mutex<RoomState>, Condvar)>);
+
+impl RoomDoor {
+    fn ask(&self, id: &str) -> Verdict {
+        let (lock, cv) = &*self.0;
+        let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let stays = |s: &RoomState| s.admitted.get(id).is_some_and(Admitted::stays);
+        let named = |s: &RoomState| s.guests.iter().any(|g| g == id);
+        if stays(&st) {
+            return Verdict::In;
+        }
+        if st.stop || st.lost {
+            return Verdict::NotInRoom;
+        }
+        if named(&st) {
+            return Verdict::In;
+        }
+        // an answer already on the wire may predate this guest's `SHOP`: wait for the one after it
+        let target = st.asked + if st.busy { 2 } else { 1 };
+        st.want = true;
+        cv.notify_all();
+        let (st, _) = cv
+            .wait_timeout_while(st, ADMIT_WAIT, |s| {
+                s.asked < target && !s.stop && !s.lost && !stays(s)
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        if stays(&st) {
+            Verdict::In
+        } else if st.stop || st.lost {
+            Verdict::NotInRoom
+        } else if named(&st) {
+            Verdict::In
+        } else if st.asked < target || !st.fresh {
+            Verdict::NoAnswer
+        } else {
+            Verdict::NotInRoom
+        }
+    }
+}
+
+impl Door for RoomDoor {
+    fn admit(&self, id: &EndpointId) -> Verdict {
+        let id = naomi::id_text(id);
+        let verdict = self.ask(&id);
+        if verdict == Verdict::In {
+            let mut st = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+            st.admitted.entry(id).or_default().open += 1;
+        }
+        verdict
+    }
+
+    fn left(&self, id: &EndpointId, broken: bool) {
+        let id = naomi::id_text(id);
+        let mut st = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(a) = st.admitted.get_mut(&id) {
+            a.open = a.open.saturating_sub(1);
+            a.until = broken.then(|| Instant::now() + LOST_AFTER);
+            if a.open == 0 {
+                st.guests.retain(|g| *g != id); // the list may be from before it left
             }
-            if st.stop || st.lost {
-                return Verdict::NotInRoom;
-            }
-            if st.guests.contains(&id) {
-                st.admitted.insert(id);
-                return Verdict::In;
-            }
-            // an answer already on the wire may predate this guest's `SHOP`: wait for the one after it
-            let target = st.asked + if st.busy { 2 } else { 1 };
-            st.want = true;
-            cv.notify_all();
-            let (mut st, _) = cv
-                .wait_timeout_while(st, ADMIT_WAIT, |s| {
-                    s.asked < target && !s.stop && !s.lost && !s.admitted.contains(&id)
-                })
-                .unwrap_or_else(PoisonError::into_inner);
-            if st.admitted.contains(&id) {
-                Verdict::In
-            } else if st.stop || st.lost {
-                Verdict::NotInRoom
-            } else if st.guests.contains(&id) {
-                st.admitted.insert(id);
-                Verdict::In
-            } else if st.asked < target || !st.fresh {
-                Verdict::NoAnswer
-            } else {
-                Verdict::NotInRoom
-            }
-        })
+        }
+        st.admitted.retain(|_, a| a.stays());
     }
 }
 
@@ -395,7 +451,7 @@ impl Drop for HostRoom {
 }
 
 enum Action {
-    Cycle(Current),
+    Cycle(CreatedRoom),
     Recreate,
 }
 
@@ -470,18 +526,13 @@ fn work(spec: RoomSpec, state: Arc<(Mutex<RoomState>, Condvar)>, log: Log, on_ro
             Action::Recreate => {
                 match create_room(addr, &spec.host_id, spec.max, spec.public, &spec.name) {
                     Ok(made) => {
-                        let (id, code) = (made.id, made.code);
                         let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
                         if st.stop {
                             drop(st);
-                            let _ = lobby::close(addr, &id, &made.ticket);
+                            let _ = lobby::close(addr, &made.id, &made.ticket);
                             return;
                         }
-                        st.current = Some(Current {
-                            id: id.clone(),
-                            code: code.clone(),
-                            ticket: made.ticket,
-                        });
+                        st.current = Some(made.clone());
                         st.lost = false;
                         st.guests.clear();
                         st.fresh = false;
@@ -495,9 +546,10 @@ fn work(spec: RoomSpec, state: Arc<(Mutex<RoomState>, Condvar)>, log: Log, on_ro
                         drop(st);
                         cv.notify_all();
                         log(&format!(
-                            "room {code}: the lobby lost the old one; made a new room {id}"
+                            "room {}: the lobby lost the old one; made a new room {}",
+                            made.code, made.id
                         ));
-                        on_room(&id, &code);
+                        on_room(&made);
                     }
                     Err(e) => {
                         log(&format!(

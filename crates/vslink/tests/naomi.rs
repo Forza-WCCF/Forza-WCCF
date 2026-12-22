@@ -1,9 +1,10 @@
 //! The WCCF 2005-06 tunnel on one PC: an in-process iroh test relay, a host side whose "server tree" is a TCP echo
 //! on another loopback address, and join sides for seats 1-8. Checked: seat 1 reaches the host echo from 127.0.0.11
 //! and seat 2 from 127.0.0.12; a host connection to 127.0.0.11:10703 reaches the guest's 127.0.0.1:10703 echo; a stream
-//! headed by a port outside the list is closed and logged; a second guest on a used seat is refused and logged.
+//! headed by a port outside the list is closed and logged; a guest whose seat is taken gets a free one.
 
 use forza::service::Log;
+use iroh::endpoint::ConnectionError;
 use iroh::tls::CaTlsConfig;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
@@ -343,7 +344,28 @@ fn empty_seat_10703_connection_is_closed_and_logged() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Acceptance 3: a stream whose 2-byte header names a port outside the list is closed and logged.
+/// A guest endpoint with a fresh key and its connection to the host, no handshake yet.
+async fn raw_guest(
+    map: &iroh::RelayMap,
+    host: iroh::PublicKey,
+    url: &iroh::RelayUrl,
+) -> (iroh::Endpoint, iroh::endpoint::Connection) {
+    let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .secret_key(iroh::SecretKey::generate())
+        .relay_mode(iroh::RelayMode::Custom(map.clone()))
+        .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+        .clear_address_lookup()
+        .bind()
+        .await
+        .unwrap();
+    ep.online().await;
+    let addr = iroh::EndpointAddr::new(host).with_relay_url(url.clone());
+    let conn = ep.connect(addr, naomi::ALPN).await.unwrap();
+    (ep, conn)
+}
+
+/// Acceptance 3: a stream whose 2-byte header names a port outside the list is closed and logged. On the way: a guest
+/// that insists on a taken seat is refused.
 #[test]
 fn a_stream_header_outside_the_list_is_closed_and_logged() {
     let _lock = lock_fixed_ports();
@@ -364,24 +386,24 @@ fn a_stream_header_outside_the_list_is_closed_and_logged() {
     let map = relay.map.clone();
     let url = relay.url.clone();
     let closed = relay.rt.block_on(async move {
-        let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-            .secret_key(iroh::SecretKey::generate())
-            .relay_mode(iroh::RelayMode::Custom(map))
-            .ca_tls_config(CaTlsConfig::insecure_skip_verify())
-            .clear_address_lookup()
-            .bind()
-            .await
-            .unwrap();
-        ep.online().await;
-        let addr = iroh::EndpointAddr::new(pk).with_relay_url(url);
-        let conn = ep.connect(addr, naomi::ALPN).await.unwrap();
-        // seat handshake, seat 1
+        let (ep, conn) = raw_guest(&map, pk, &url).await;
+        // seat handshake, seat 1, any other will do
         let (mut hw, mut hr) = conn.open_bi().await.unwrap();
-        hw.write_all(&[1u8]).await.unwrap();
+        hw.write_all(&[1u8, 0]).await.unwrap();
         hw.finish().unwrap();
         let mut ack = [0u8; 1];
         hr.read_exact(&mut ack).await.unwrap();
         assert_eq!(ack[0], 1);
+        // another guest whose game already runs on seat 1 gets no other seat
+        let (other, late) = raw_guest(&map, conn.remote_id(), &url).await;
+        let (mut hw, mut hr) = late.open_bi().await.unwrap();
+        hw.write_all(&[1u8, 1]).await.unwrap();
+        assert!(hr.read_exact(&mut ack).await.is_err());
+        match late.closed().await {
+            ConnectionError::ApplicationClosed(c) => assert_eq!(&c.reason[..], b"seat in use"),
+            e => panic!("{e}"),
+        }
+        other.close().await;
         // a header outside the list
         let (mut w, mut r) = conn.open_bi().await.unwrap();
         w.write_all(&12345u16.to_le_bytes()).await.unwrap();
@@ -398,6 +420,46 @@ fn a_stream_header_outside_the_list_is_closed_and_logged() {
     assert!(closed, "the refused stream was not closed within 10 s");
     wait_logged(&host_lines, "stream for port 12345 refused");
 
+    drop(host);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Connections without a seat are counted: the 17th is refused, and one more fits when one leaves. The kinds of stream
+/// the tunnel never reads cannot be opened.
+#[test]
+fn connections_without_a_seat_are_limited() {
+    let _lock = lock_fixed_ports();
+    let dir = temp_dir("door");
+    let relay = relay();
+    let (host_log, host_lines) = logger("host");
+    let host = naomi::spawn(config(
+        &relay,
+        Role::Host,
+        dir.join("host.key"),
+        host_log,
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::LOCALHOST,
+    ))
+    .unwrap();
+    let pk = iroh::PublicKey::from_bytes(&host.id).unwrap();
+    relay.rt.block_on(async {
+        let (ep, first) = raw_guest(&relay.map, pk, &relay.url).await;
+        let uni = tokio::time::timeout(Duration::from_millis(500), first.open_uni()).await;
+        assert!(uni.is_err(), "a one-way stream opened");
+        let addr = iroh::EndpointAddr::new(pk).with_relay_url(relay.url.clone());
+        let mut open = vec![first];
+        for _ in 1..16 {
+            open.push(ep.connect(addr.clone(), naomi::ALPN).await.unwrap());
+        }
+        assert!(ep.connect(addr.clone(), naomi::ALPN).await.is_err());
+        open.pop().unwrap().close(0u8.into(), b"bye");
+        let end = Instant::now() + Duration::from_secs(10);
+        while ep.connect(addr.clone(), naomi::ALPN).await.is_err() {
+            assert!(Instant::now() < end, "no place after one left");
+        }
+        ep.close().await;
+    });
+    assert!(logged(&host_lines, "16 at the door already"));
     drop(host);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -460,70 +522,70 @@ fn host_reports_guest_joined_and_left() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A second guest on a seat already in use is refused: the join fails and the host logs the reason.
+/// The host decides the seat. A guest whose wish is taken gets the lowest free seat; a guest that comes again under
+/// the same id gets one seat, not two: the host ends its old connection.
 #[test]
-fn a_second_guest_on_a_used_seat_is_refused() {
+fn the_host_gives_each_id_one_free_seat() {
+    use vslink::naomi::SeatEvent::{Joined, Left};
     let _lock = lock_fixed_ports();
-    let dir = temp_dir("duplicate");
+    let dir = temp_dir("free-seat");
     let relay = relay();
+    let events: Arc<Mutex<Vec<vslink::naomi::SeatEvent>>> = Arc::default();
+    let seen = events.clone();
     let (host_log, host_lines) = logger("host");
-    let host = naomi::spawn(config(
+    let mut cfg = config(
         &relay,
         Role::Host,
         dir.join("host.key"),
         host_log,
         Ipv4Addr::LOCALHOST,
         Ipv4Addr::LOCALHOST,
-    ))
-    .unwrap();
-    let (first_log, _first_lines) = logger("first");
-    let first = naomi::spawn(config(
-        &relay,
-        Role::Join {
+    );
+    cfg.on_seat = Some(Arc::new(move |event| seen.lock().unwrap().push(event)));
+    let host = naomi::spawn(cfg).unwrap();
+    let guest = |key: &str, seat, local| {
+        let (log, _) = logger(key);
+        let role = Role::Join {
             host: host.id,
-            seat: 1,
-        },
-        dir.join("first.key"),
-        first_log,
-        Ipv4Addr::LOCALHOST,
-        Ipv4Addr::LOCALHOST,
-    ))
-    .unwrap();
+            seat,
+        };
+        let local = Ipv4Addr::new(127, 0, 0, local);
+        let key_file = dir.join(key);
+        let link = naomi::spawn(config(
+            &relay,
+            role,
+            key_file,
+            log,
+            Ipv4Addr::LOCALHOST,
+            local,
+        ));
+        link.unwrap_or_else(|e| panic!("{key} for seat {seat}: {e}"))
+    };
+    let first = guest("first.key", 1, 2);
+    let second = guest("second.key", 1, 3);
     wait_logged(
         &host_lines,
-        &format!("guest {} -> 127.0.0.11", naomi::id_text(&first.id)),
+        &format!("guest {} -> 127.0.0.12", naomi::id_text(&second.id)),
     );
 
-    let second_key = dir.join("second.key");
-    let second_id = naomi::own_id(&second_key).unwrap();
-    let (second_log, _second_lines) = logger("second");
-    let err = naomi::spawn(config(
-        &relay,
-        Role::Join {
-            host: host.id,
-            seat: 1,
-        },
-        second_key,
-        second_log,
-        Ipv4Addr::LOCALHOST,
-        Ipv4Addr::new(127, 0, 0, 3),
-    ))
-    .err()
-    .expect("a second guest on seat 1 must be refused");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("seat 1") && msg.contains("in use"),
-        "refusal error: {msg}"
-    );
+    let again = guest("first.key", 3, 4);
     wait_logged(
         &host_lines,
-        &format!(
-            "guest {} refused: seat 1 already in use",
-            naomi::id_text(&second_id)
-        ),
+        &format!("guest {} -> 127.0.0.13", naomi::id_text(&again.id)),
+    );
+    let events = events.lock().unwrap().clone();
+    assert_eq!((first.seat, second.seat, again.seat), (1, 2, 3));
+    assert_eq!(
+        events,
+        [
+            Joined { seat: 1 },
+            Joined { seat: 2 },
+            Left { seat: 1 },
+            Joined { seat: 3 },
+        ]
     );
 
-    drop((first, host));
+    drop((first, second, again, host));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
