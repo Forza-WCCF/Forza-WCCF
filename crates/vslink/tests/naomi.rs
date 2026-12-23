@@ -425,7 +425,7 @@ fn a_stream_header_outside_the_list_is_closed_and_logged() {
 }
 
 /// Connections without a seat are counted: the 17th is refused, and one more fits when one leaves. The kinds of stream
-/// the tunnel never reads cannot be opened.
+/// the tunnel never reads cannot be opened, and a build with the old handshake gets no connection.
 #[test]
 fn connections_without_a_seat_are_limited() {
     let _lock = lock_fixed_ports();
@@ -447,6 +447,9 @@ fn connections_without_a_seat_are_limited() {
         let uni = tokio::time::timeout(Duration::from_millis(500), first.open_uni()).await;
         assert!(uni.is_err(), "a one-way stream opened");
         let addr = iroh::EndpointAddr::new(pk).with_relay_url(relay.url.clone());
+        // a build from before the host gave the seats
+        let old = ep.connect(addr.clone(), b"forza-wccf/wccf0506/1").await;
+        assert!(old.is_err(), "an old build got a connection");
         let mut open = vec![first];
         for _ in 1..16 {
             open.push(ep.connect(addr.clone(), naomi::ALPN).await.unwrap());
