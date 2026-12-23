@@ -653,14 +653,28 @@ pub fn running_server_process() -> Option<String> {
     None
 }
 
-/// Hides the server programs' windows, so that nobody closes the server by closing one. A program that shows a message
-/// box (class `#32770`) stays as it is.
+/// One of the server programs' own main windows: a visible `#32770` dialog titled `WCCF CONTROL` or `WCCFD` that is
+/// not shaped like a message box. A message box has an owner window or a static text with an OK button; another
+/// dialog or title is left visible when unsure.
+#[cfg(windows)]
+fn is_server_main_window(w: &forza::procs::Window) -> bool {
+    w.visible
+        && w.class == "#32770"
+        && matches!(w.title.as_str(), "WCCF CONTROL" | "WCCFD")
+        && !w.owner
+        && !(w.has_static && w.has_ok_button)
+}
+
+/// Hides the server programs' windows, so that nobody closes the server by closing one: the two main dialogs
+/// (`WCCF CONTROL`, `WCCFD`) and any other visible window that is not a dialog. A message box (class `#32770`, with
+/// an owner or a static text and an OK button) stays visible, also when it opens while the main window is hidden.
 #[cfg(windows)]
 pub fn hide_server_windows() {
     for p in server_processes() {
-        let asks = |w: &forza::procs::Window| w.visible && w.class == "#32770";
-        if !forza::procs::windows(p.pid).iter().any(asks) {
-            forza::procs::hide_windows(p.pid);
+        for w in forza::procs::windows(p.pid) {
+            if w.visible && (w.class != "#32770" || is_server_main_window(&w)) {
+                forza::procs::hide_window(&w);
+            }
         }
     }
 }

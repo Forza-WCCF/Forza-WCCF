@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::{fs, mem, ptr};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, FALSE, HWND, INVALID_HANDLE_VALUE, LPARAM, TRUE,
+    CloseHandle, FALSE, HWND, INVALID_HANDLE_VALUE, LPARAM, TRUE, WPARAM,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetTcpTable, GetUdpTable, MIB_TCP_STATE_LISTEN, MIB_TCPROW_LH, MIB_UDPROW,
@@ -25,8 +25,9 @@ use windows_sys::Win32::System::Threading::{
     QueryFullProcessImageNameW, TerminateProcess,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, SW_HIDE,
-    SW_SHOWNOACTIVATE, ShowWindowAsync,
+    EnumChildWindows, EnumWindows, GW_OWNER, GetClassNameW, GetWindow, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindowVisible, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_HIDE,
+    SW_SHOWNOACTIVATE, SendMessageTimeoutW, ShowWindowAsync, WM_GETTEXT,
 };
 use windows_sys::core::BOOL;
 
@@ -202,12 +203,66 @@ pub fn kill(pid: u32) -> bool {
     }
 }
 
-/// A top-level window: its handle, class name, title and whether it is visible.
+/// A top-level window: its handle, class name, title and whether it is visible. A dialog (`#32770`) also tells
+/// whether it has an owner window, a Static child and an OK button (a message box's shape).
 pub struct Window {
     pub hwnd: HWND,
     pub class: String,
     pub title: String,
     pub visible: bool,
+    /// The dialog has an owner window (`GW_OWNER`), as a message box shown by a program has.
+    pub owner: bool,
+    /// The dialog has a Static child (its message text or a label).
+    pub has_static: bool,
+    /// The dialog has a Button child whose text is OK.
+    pub has_ok_button: bool,
+}
+
+/// What a dialog's children include, for [`Window`].
+struct DialogChildren {
+    has_static: bool,
+    has_ok_button: bool,
+}
+
+unsafe extern "system" fn dialog_child(hwnd: HWND, lp: LPARAM) -> BOOL {
+    // SAFETY: lp is the &mut DialogChildren given to EnumChildWindows, alive for the enumeration.
+    let children = unsafe { &mut *(lp as *mut DialogChildren) };
+    let mut class = [0u16; 32];
+    // SAFETY: a child window handle Windows gave; the buffer and its length go together.
+    let n = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), 32) }.max(0) as usize;
+    let class = String::from_utf16_lossy(&class[..n]);
+    if class.eq_ignore_ascii_case("Static") {
+        children.has_static = true;
+    } else if class.eq_ignore_ascii_case("Button") && button_is_ok(hwnd) {
+        children.has_ok_button = true;
+    }
+    TRUE
+}
+
+/// A button's text is OK ("OK" or "&OK", any case); the control's own id is not the same on every Windows build.
+fn button_is_ok(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 16];
+    let mut n = 0usize;
+    // SAFETY: the buffer and its length go together; WM_GETTEXT carries no pointer across the call; the 500 ms
+    // timeout keeps a hung program from stalling the caller.
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_GETTEXT,
+            buf.len() as WPARAM,
+            buf.as_mut_ptr() as LPARAM,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            500,
+            &mut n,
+        )
+    };
+    if ok == 0 {
+        return false;
+    }
+    let text = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
+    text.trim()
+        .trim_start_matches('&')
+        .eq_ignore_ascii_case("ok")
 }
 
 /// Every top-level window of a process (a console counts as the program's that writes to it).
@@ -227,11 +282,29 @@ pub fn windows(pid: u32) -> Vec<Window> {
                 let (mut class, mut title) = ([0u16; 256], [0u16; 256]);
                 let c = GetClassNameW(hwnd, class.as_mut_ptr(), 256).max(0) as usize;
                 let t = GetWindowTextW(hwnd, title.as_mut_ptr(), 256).max(0) as usize;
+                let class = String::from_utf16_lossy(&class[..c]);
+                let (owner, has_static, has_ok_button) = if class == "#32770" {
+                    let mut children = DialogChildren {
+                        has_static: false,
+                        has_ok_button: false,
+                    };
+                    EnumChildWindows(hwnd, Some(dialog_child), (&raw mut children) as LPARAM);
+                    (
+                        !GetWindow(hwnd, GW_OWNER).is_null(),
+                        children.has_static,
+                        children.has_ok_button,
+                    )
+                } else {
+                    (false, false, false)
+                };
                 find.found.push(Window {
                     hwnd,
-                    class: String::from_utf16_lossy(&class[..c]),
+                    class,
                     title: String::from_utf16_lossy(&title[..t]),
                     visible: IsWindowVisible(hwnd) != 0,
+                    owner,
+                    has_static,
+                    has_ok_button,
                 });
             }
         }
@@ -254,16 +327,21 @@ pub fn has_window(pid: u32) -> bool {
         .any(|w| w.visible || w.title.starts_with(crate::kit::PROJECTOR_TITLE))
 }
 
+/// Hides one window; asynchronous, as [`hide_windows`].
+pub fn hide_window(w: &Window) {
+    // SAFETY: a window handle Windows just gave.
+    unsafe {
+        ShowWindowAsync(w.hwnd, SW_HIDE);
+    }
+}
+
 /// Hides every visible top-level window of a process; their titles.  Asynchronous: never waits for the program (a stuck
 /// one included), so the windows go a moment later.
 pub fn hide_windows(pid: u32) -> Vec<String> {
     windows(pid)
         .into_iter()
         .filter(|w| w.visible)
-        // SAFETY: a window handle Windows just gave.
-        .inspect(|w| unsafe {
-            ShowWindowAsync(w.hwnd, SW_HIDE);
-        })
+        .inspect(hide_window)
         .map(|w| w.title)
         .collect()
 }
