@@ -3,7 +3,8 @@
 //! holds addresses, card numbers or names of people.
 //!
 //! The words, one line each way, the desk hangs up after its answer:
-//! - `LOBBY edition` -> one [`Lobby`] JSON line, or `ERR slow`.
+//! - `LOBBY edition` -> one [`Lobby`] JSON line, or `ERR slow`. A 2017-18 desk also answers `LOBBY 2005-06`: the
+//!   public 2005-06 rooms only (`max` = MAX, edition `2005-06`), never its own arcade or a 2017-18 room.
 //! - `RESERVE id [n]` -> [`Reserved`]: an arcade seat or the guest seat of a VS room.
 //! - `HEARTBEAT t`, `RELEASE t` -> `OK` | `GONE`.
 //! - `CREATE vs` -> [`Created`]: a VS room with this PC on seat 1; `CREATE vs open` puts it in the open pool instead
@@ -25,6 +26,13 @@
 //!   Desks before this list rooms without [`Arcade::room`]. The Launcher joins a row with it by `JOIN id`; a 2017-18
 //!   row without it is the desk's own arcade, joined by playing at the desk's address (an old desk's room among
 //!   them would lead there too).
+//! - `CREATE 0506 ID MAX public|private [NAME...]` (2005-06, on a 2017-18 desk) -> [`Created`] with seat 0: a WCCF
+//!   2005-06 room hosted by the PC whose tunnel is ID, `MAX` guest seats 1-8, its host on no seat (as `CREATE
+//!   seatless`). `ERR id` for a bad tunnel id, `ERR max` for MAX outside 1-8. Same caps and limits as the arcade
+//!   rooms, counted together with them; no room secret.
+//! - `JOIN 0506 CODE|ID [n]` (2005-06) -> [`Reserved`]: a guest seat 1..=MAX in a 2005-06 room, by its code or a
+//!   listed (`public`) room's id; a private room's id answers `CLOSED`. `JOIN` answers `CLOSED` for a 2005-06 room
+//!   and `JOIN 0506` for a 2017-18 one; `SHOP`, `HEARTBEAT`, `RELEASE` and `CLOSE` work on both unchanged.
 //! - `SHOP t [ID]` -> [`Peers`] | `GONE`: a guest's ticket (telling its own tunnel id) gets the host's id, the host's
 //!   ticket the ids of the guests that asked. Ids go only to tickets of the same room, never into `LOBBY`.
 
@@ -46,6 +54,8 @@ pub const ARCADE_CODE_LEN: usize = 8;
 pub const ARCADE_NAME_LEN: usize = 24;
 /// A listed arcade room's name when its host gave none.
 pub const ARCADE_ROOM_NAME: &str = "Arcade room";
+/// The `LOBBY` word and the answer's `edition` for WCCF 2005-06 rooms ([`fetch_0506`]); not an [`Edition`](crate::Edition).
+pub const LOBBY_0506: &str = "2005-06";
 
 /// An arcade room's name as the words carry it: no control characters, single spaces, at most [`ARCADE_NAME_LEN`]
 /// characters; empty when nothing is left.
@@ -277,6 +287,19 @@ pub enum Ask {
         public: bool,
         name: String,
     },
+    /// `CREATE 0506 ID MAX public|private [NAME...]` (2005-06): a room for WCCF 2005-06, its host on no seat and
+    /// `max` guest seats 1-8.
+    Create0506 {
+        host: String,
+        max: u8,
+        public: bool,
+        name: String,
+    },
+    /// `JOIN 0506 CODE|ID [n]` (2005-06): a guest seat 1..=MAX in a 2005-06 room.
+    Join0506 {
+        code: String,
+        seat: Option<u8>,
+    },
     JoinArcade {
         code: String,
         seat: Option<u8>,
@@ -335,6 +358,21 @@ impl Ask {
                 let sp = if name.is_empty() { "" } else { " " };
                 format!("CREATE seatless {host} {vis}{sp}{name}\n")
             }
+            Ask::Create0506 {
+                host,
+                max,
+                public,
+                name,
+            } => {
+                let vis = if *public { "public" } else { "private" };
+                let sp = if name.is_empty() { "" } else { " " };
+                format!("CREATE 0506 {host} {max} {vis}{sp}{name}\n")
+            }
+            Ask::Join0506 { code, seat: None } => format!("JOIN 0506 {code}\n"),
+            Ask::Join0506 {
+                code,
+                seat: Some(n),
+            } => format!("JOIN 0506 {code} {n}\n"),
             Ask::JoinArcade { code, seat: None } => format!("JOIN {code}\n"),
             Ask::JoinArcade {
                 code,
@@ -416,6 +454,30 @@ impl Ask {
                 host: s(id),
                 public: vis == "public",
                 name: arcade_name(&name.join(" ")),
+            },
+            [
+                "CREATE",
+                "0506",
+                id,
+                max,
+                vis @ ("public" | "private"),
+                ref name @ ..,
+            ] if valid_endpoint_id(id) => {
+                let max = max.parse().ok().filter(|m| super::SEATS.contains(m))?;
+                Ask::Create0506 {
+                    host: s(id),
+                    max,
+                    public: vis == "public",
+                    name: arcade_name(&name.join(" ")),
+                }
+            }
+            ["JOIN", "0506", c] => Ask::Join0506 {
+                code: s(c),
+                seat: None,
+            },
+            ["JOIN", "0506", c, n] => Ask::Join0506 {
+                code: s(c),
+                seat: Some(n.parse().ok()?),
             },
             ["JOIN", c] => Ask::JoinArcade {
                 code: s(c),
@@ -571,13 +633,17 @@ fn ask(addr: SocketAddr, line: &str) -> Result<String, String> {
 
 /// `LOBBY edition`: the desk's answer, or why there is none (`ERR slow` included).
 pub fn fetch(addr: SocketAddr, edition: &str) -> Result<Lobby, String> {
-    Lobby::parse(&ask(
+    let a = ask(
         addr,
         &Ask::Lobby {
             edition: edition.into(),
         }
         .line(),
-    )?)
+    )?;
+    if a.starts_with("ERR") {
+        return Err(a);
+    }
+    Lobby::parse(&a)
 }
 
 /// `OK` true, `GONE` false, anything else the error.
@@ -635,7 +701,11 @@ pub fn create_seatless_arcade(
         }
         .line(),
     )?;
-    // seat 0 only here: `Created::parse` takes the VS rooms' 1-2
+    parse_seatless(&a)
+}
+
+/// A seatless host's answer (`ROOM id code t 0`), or [`Created::parse`]: `Created::parse` takes the VS rooms' 1-2.
+fn parse_seatless(a: &str) -> Result<Created, String> {
     match a.split_whitespace().collect::<Vec<_>>()[..] {
         ["ROOM", id, code, t, "0"] => Ok(Created::Room {
             id: id.into(),
@@ -643,8 +713,31 @@ pub fn create_seatless_arcade(
             ticket: t.into(),
             seat: 0,
         }),
-        _ => Created::parse(&a).ok_or(a),
+        _ => Created::parse(a).ok_or_else(|| a.to_owned()),
     }
+}
+
+/// `CREATE 0506 ID MAX public|private [NAME...]` (2005-06, on a 2017-18 desk): a WCCF 2005-06 room for the PC whose
+/// tunnel is `host`, `max` guest seats (1-8), the host on seat 0; `public` lists it in `LOBBY 2005-06` (never its
+/// code) under `name` ([`arcade_name`] applied; empty: the desk's own).
+pub fn create_0506(
+    addr: SocketAddr,
+    host: &str,
+    max: u8,
+    public: bool,
+    name: &str,
+) -> Result<Created, String> {
+    let a = ask(
+        addr,
+        &Ask::Create0506 {
+            host: host.into(),
+            max,
+            public,
+            name: arcade_name(name),
+        }
+        .line(),
+    )?;
+    parse_seatless(&a)
 }
 
 /// `JOIN CODE [n]`: a guest seat in the arcade room with that code, or in the listed room with that id.
@@ -658,6 +751,24 @@ pub fn join_arcade(addr: SocketAddr, code: &str, seat: Option<u8>) -> Result<Res
         .line(),
     )?;
     Reserved::parse(&a).ok_or(a)
+}
+
+/// `JOIN 0506 CODE|ID [n]` (2005-06): a guest seat (1..=MAX) in a 2005-06 room, by its code or a listed room's id.
+pub fn join_0506(addr: SocketAddr, code: &str, seat: Option<u8>) -> Result<Reserved, String> {
+    let a = ask(
+        addr,
+        &Ask::Join0506 {
+            code: code.into(),
+            seat,
+        }
+        .line(),
+    )?;
+    Reserved::parse(&a).ok_or(a)
+}
+
+/// `LOBBY 2005-06`: the public 2005-06 rooms a 2017-18 desk lists (`edition` `2005-06`, never its own arcade).
+pub fn fetch_0506(addr: SocketAddr) -> Result<Lobby, String> {
+    fetch(addr, LOBBY_0506)
 }
 
 /// `SHOP t [ID]`: the room's other tunnel ids for this ticket; `Ok(None)` when the desk says `GONE`.
@@ -918,6 +1029,123 @@ mod tests {
         assert_eq!(
             Ask::parse(&format!("CREATE shop {id} {} private", &id[..60])),
             None
+        );
+    }
+
+    /// The 2005-06 room words: only a well-formed tunnel id and a MAX of guest seats 1-8 are words.
+    #[test]
+    fn rooms_0506_words_round_trip() {
+        let id = "ab".repeat(32);
+        for ask in [
+            Ask::Create0506 {
+                host: id.clone(),
+                max: 1,
+                public: false,
+                name: String::new(),
+            },
+            Ask::Create0506 {
+                host: id.clone(),
+                max: 8,
+                public: true,
+                name: "Sala 2005".into(),
+            },
+            Ask::Join0506 {
+                code: "K7QMZD".into(),
+                seat: None,
+            },
+            Ask::Join0506 {
+                code: id.clone(),
+                seat: Some(4),
+            },
+            Ask::Lobby {
+                edition: "2005-06".into(),
+            },
+        ] {
+            assert_eq!(Ask::parse(&ask.line()), Some(ask.clone()), "{ask:?}");
+        }
+        assert_eq!(
+            Ask::Create0506 {
+                host: id.clone(),
+                max: 4,
+                public: false,
+                name: String::new(),
+            }
+            .line(),
+            format!("CREATE 0506 {id} 4 private\n")
+        );
+        assert_eq!(
+            Ask::Create0506 {
+                host: id.clone(),
+                max: 4,
+                public: true,
+                name: "Sala".into(),
+            }
+            .line(),
+            format!("CREATE 0506 {id} 4 public Sala\n")
+        );
+        assert_eq!(Ask::parse("CREATE 0506 1.2.3.4 4 public"), None);
+        assert_eq!(Ask::parse(&format!("CREATE 0506 {id} 0 public")), None);
+        assert_eq!(Ask::parse(&format!("CREATE 0506 {id} 9 public")), None);
+        assert_eq!(Ask::parse(&format!("CREATE 0506 {id} 4")), None);
+        assert_eq!(Ask::parse(&format!("CREATE 0506 {id} x public")), None);
+    }
+
+    /// The 2005-06 client calls send the words and read the desk's answers.
+    #[test]
+    fn client_calls_for_rooms_0506_send_the_words() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let desk = std::thread::spawn(move || {
+            let mut heard = vec![];
+            for _ in 0..3 {
+                let (c, _) = l.accept().unwrap();
+                let mut line = String::new();
+                std::io::BufRead::read_line(&mut std::io::BufReader::new(&c), &mut line).unwrap();
+                let answer = match Ask::parse(&line) {
+                    Some(Ask::Lobby { edition }) if edition == "2005-06" => {
+                        r#"{"v":1,"edition":"2005-06","at":1}"#.to_owned() + "\n"
+                    }
+                    Some(Ask::Create0506 { host, max: 2, .. }) if host == "ab".repeat(32) => {
+                        "ROOM r7x1 K7QMZD t9 0\n".to_owned()
+                    }
+                    Some(Ask::Join0506 {
+                        code,
+                        seat: Some(1),
+                    }) if code == "r7x1" => "TICKET t10 1\n".to_owned(),
+                    _ => "ERR\n".to_owned(),
+                };
+                (&c).write_all(answer.as_bytes()).unwrap();
+                heard.push(line);
+            }
+            heard
+        });
+        let l = fetch_0506(addr).unwrap();
+        assert_eq!((l.edition.as_str(), l.arcades.len()), ("2005-06", 0));
+        let created = create_0506(addr, &"ab".repeat(32), 2, true, "Sala").unwrap();
+        assert_eq!(
+            created,
+            Created::Room {
+                id: "r7x1".into(),
+                code: "K7QMZD".into(),
+                ticket: "t9".into(),
+                seat: 0,
+            }
+        );
+        assert_eq!(
+            join_0506(addr, "r7x1", Some(1)).unwrap(),
+            Reserved::Ticket {
+                ticket: "t10".into(),
+                seat: 1
+            }
+        );
+        let heard = desk.join().unwrap();
+        assert_eq!(
+            heard,
+            [
+                "LOBBY 2005-06\n".to_owned(),
+                format!("CREATE 0506 {} 2 public Sala\n", "ab".repeat(32)),
+                "JOIN 0506 r7x1 1\n".to_owned(),
+            ]
         );
     }
 

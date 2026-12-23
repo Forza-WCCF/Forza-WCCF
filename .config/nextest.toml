@@ -2,10 +2,16 @@
 # wgpu devices made in parallel crashed the test process (crates/forza-ui/tests/it/snapshots.rs). One at a time.
 [test-groups]
 gpu = { max-threads = 1 }
+# the 2005-06 tunnel tests bind the game's fixed ports: in a queue here, not each waiting (and timing out) on their lock
+naomi-ports = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = "test(/^snapshots::/)"
 test-group = "gpu"
+
+[[profile.default.overrides]]
+filter = "package(vslink) & binary(/^naomi/)"
+test-group = "naomi-ports"
 
 [profile.default]
 # A test that hangs (the launcher's start real processes) ends after 3 minutes instead of at the runner's 20 min limit

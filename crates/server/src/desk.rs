@@ -12,7 +12,13 @@
 //! `RESERVE room-id [2]` -> `TICKET t 2` | `FULL` | `TAKEN` | `CLOSED`, `READY id t`, `CLOSE id t`, and `HEARTBEAT` /
 //! `RELEASE` for room tickets as for arcade seats. Each live room ticket is told to the shared [`Matcher`], which pairs
 //! the two PCs holding one room's tickets with each other only (`crates/server/README.md`, "VS rooms").
+//!
+//! WCCF 2005-06 rooms (2017-18 desk, [`forza::online::lobby`] has the words): `CREATE 0506 ID MAX public|private
+//! [NAME...]` -> `ROOM id code t 0` | `FULL`, `JOIN 0506 CODE|ID [n]` -> `TICKET t n` | `FULL` | `TAKEN` | `CLOSED`,
+//! `LOBBY 2005-06` -> the public 2005-06 rooms only. `SHOP`, `HEARTBEAT`, `RELEASE` and `CLOSE` work as for arcade
+//! rooms; the limits and caps are the same, counted together with the arcade rooms.
 
+use crate::arcade_room::Kind;
 use crate::{Edition, Handle, Log};
 use forza::online::lobby::{
     self, Arcade, Created, Lobby, Occupant, Reserved, ServerNotice, State as ArcadeState, VsRoom,
@@ -385,9 +391,9 @@ struct Shared {
     held: AtomicBool,
     /// This run's arcade id in the lobby: random, never stored.
     arcade_id: String,
-    /// Last `LOBBY` per address, and the cached answer with its build time.
+    /// Last `LOBBY` per address, and the cached answers per edition with their build time.
     lobby_seen: Mutex<HashMap<String, Instant>>,
-    lobby_cached: Mutex<Option<(Instant, String)>>,
+    lobby_cached: Mutex<HashMap<String, (Instant, String)>>,
     /// The notice file as last read: its modified time, and its notice with the window's start and end.
     notice: Mutex<Option<(Option<SystemTime>, Option<Notice>)>>,
     /// Open connections per address ([`MAX_PER_IP`]), each one a [`Slot`].
@@ -676,10 +682,32 @@ fn session(
         // 2017-18 arcade rooms: no matcher needed, the arcade's own desk seats its PCs; the wire tokens `CREATE shop`
         // and `SHOP` are kept from before the arcade rename, as 0.6.x clients send them
         ["CREATE", "shop", host] if !e1011 => {
-            return create_arcade(sh, ip, host, None, false, String::new(), false, &mut out);
+            return create_arcade(
+                sh,
+                ip,
+                host,
+                None,
+                false,
+                String::new(),
+                false,
+                Kind::Arcade,
+                8,
+                &mut out,
+            );
         }
         ["CREATE", "shop", host, "public"] if !e1011 => {
-            return create_arcade(sh, ip, host, None, true, String::new(), false, &mut out);
+            return create_arcade(
+                sh,
+                ip,
+                host,
+                None,
+                true,
+                String::new(),
+                false,
+                Kind::Arcade,
+                8,
+                &mut out,
+            );
         }
         // the host's room secret, then public or private and maybe a name: the secret gets its last code again
         [
@@ -692,7 +720,18 @@ fn session(
         ] if !e1011 && lobby::valid_room_secret(secret) => {
             let name = lobby::arcade_name(&name.join(" "));
             let public = vis == "public";
-            return create_arcade(sh, ip, host, Some(secret), public, name, false, &mut out);
+            return create_arcade(
+                sh,
+                ip,
+                host,
+                Some(secret),
+                public,
+                name,
+                false,
+                Kind::Arcade,
+                8,
+                &mut out,
+            );
         }
         // a named room: the rest of the line is its name
         [
@@ -703,7 +742,18 @@ fn session(
             ref name @ ..,
         ] if !e1011 => {
             let name = lobby::arcade_name(&name.join(" "));
-            return create_arcade(sh, ip, host, None, vis == "public", name, false, &mut out);
+            return create_arcade(
+                sh,
+                ip,
+                host,
+                None,
+                vis == "public",
+                name,
+                false,
+                Kind::Arcade,
+                8,
+                &mut out,
+            );
         }
         // a server that hosts the arcade and plays no game (forza-arcade): no room seat of its own, guests on 1-8
         [
@@ -714,12 +764,61 @@ fn session(
             ref name @ ..,
         ] if !e1011 => {
             let name = lobby::arcade_name(&name.join(" "));
-            return create_arcade(sh, ip, host, None, vis == "public", name, true, &mut out);
+            return create_arcade(
+                sh,
+                ip,
+                host,
+                None,
+                vis == "public",
+                name,
+                true,
+                Kind::Arcade,
+                8,
+                &mut out,
+            );
         }
-        ["JOIN", code] if !e1011 => return join_arcade(sh, ip, code, None, &mut out),
+        // WCCF 2005-06 rooms on the 2017-18 desk: host on no seat (seat 0), guests 1..=MAX, same caps and limits
+        // as the arcade rooms and counted together with them
+        [
+            "CREATE",
+            "0506",
+            host,
+            max,
+            vis @ ("public" | "private"),
+            ref name @ ..,
+        ] if !e1011 => {
+            let Some(max) = max.parse::<u8>().ok().filter(|m| SEATS.contains(m)) else {
+                return out.write_all(b"ERR max\n");
+            };
+            let name = lobby::arcade_name(&name.join(" "));
+            return create_arcade(
+                sh,
+                ip,
+                host,
+                None,
+                vis == "public",
+                name,
+                true,
+                Kind::Wccf0506,
+                max,
+                &mut out,
+            );
+        }
+        ["JOIN", "0506", code] if !e1011 => {
+            return join_arcade(sh, ip, code, None, Kind::Wccf0506, &mut out);
+        }
+        ["JOIN", "0506", code, n] if !e1011 => {
+            return match n.parse().ok().filter(|n| SEATS.contains(n)) {
+                Some(n) => join_arcade(sh, ip, code, Some(n), Kind::Wccf0506, &mut out),
+                None => out.write_all(b"ERR seat\n"),
+            };
+        }
+        ["JOIN", code] if !e1011 => {
+            return join_arcade(sh, ip, code, None, Kind::Arcade, &mut out);
+        }
         ["JOIN", code, n] if !e1011 => {
             return match n.parse().ok().filter(|n| SEATS.contains(n)) {
-                Some(n) => join_arcade(sh, ip, code, Some(n), &mut out),
+                Some(n) => join_arcade(sh, ip, code, Some(n), Kind::Arcade, &mut out),
                 None => out.write_all(b"ERR seat\n"),
             };
         }
@@ -987,10 +1086,15 @@ fn occupancy(sh: &Shared, out: &mut TcpStream) -> io::Result<()> {
     out.write_all(line.as_bytes())
 }
 
-/// `LOBBY edition`: this desk's arcade as the one JSON line, then the hang-up. The answer holds no address, card
-/// number, Aime id or name of a person; ids are random per run.
+/// `LOBBY edition`: this desk's arcade as the one JSON line, then the hang-up. `LOBBY 2005-06` (on a 2017-18 desk)
+/// lists only the public 2005-06 rooms (`max` = MAX, edition `2005-06`), not the desk's own arcade or VS rooms. The
+/// answer holds no address, card number, Aime id or name of a person; ids are random per run.
 fn lobby_answer(sh: &Shared, ip: &str, edition: &str, out: &mut TcpStream) -> io::Result<()> {
-    if edition != sh.cfg.edition.name() {
+    let own = sh.cfg.edition.name();
+    let desk = edition == own;
+    // 2005-06 rooms are listed by a 2017-18 desk only; the 2010-11 desk knows no 2005-06 lobby
+    let rooms_0506 = edition == lobby::LOBBY_0506 && sh.cfg.edition == Edition::E1718;
+    if !desk && !rooms_0506 {
         return out.write_all(b"ERR edition\n");
     }
     let now = Instant::now();
@@ -1006,55 +1110,71 @@ fn lobby_answer(sh: &Shared, ip: &str, edition: &str, out: &mut TcpStream) -> io
         }
     }
     let mut cache = lock(&sh.lobby_cached);
-    if let Some((at, line)) = cache.as_ref()
+    cache.retain(|e, _| e.as_str() == own || e.as_str() == lobby::LOBBY_0506);
+    if let Some((at, line)) = cache.get(edition)
         && now.duration_since(*at) < sh.cfg.lobby_cache
     {
         return out.write_all(line.as_bytes());
     }
-    let (seats, vs, rooms) = {
-        let mut st = lock(&sh.state);
-        expire(sh, &mut st, now);
-        (
-            // the larger, not the sum: one PC may hold a seat lease and a card on the game server
-            used(sh, &st)
-                .len()
-                .max(sh.cfg.sessions.as_ref().map_or(0, |s| s.cards()))
-                .min(SEATS.count()) as u8,
-            st.rooms.iter().map(vs_room).collect(),
-            st.arcades.listed(),
-        )
-    };
-    let (phase, next_entry) = lock(&sh.in_game).phase(now);
-    let arcade = Arcade {
-        id: sh.arcade_id.clone(),
-        name: sh.cfg.name.chars().take(24).collect(),
-        seats,
-        max: SEATS.count() as u8,
-        // Control's states: 0 boot, 1 ENTRY (seats open), 2 CR_DATA_WAIT, 3 MATCHING_WAIT, 4 MATCHING, 5 GAME,
-        // 6 GAME_RESULT_WAIT, 7 GAME_RESULT. From 2 to 6 a PC that connects waits for the next ENTRY; in 7 and 1 it
-        // can sit down, so those stay OPEN.
-        state: if seats >= 8 {
-            ArcadeState::Full
-        } else if phase.is_some_and(|p| (2..=6).contains(&p)) {
-            ArcadeState::InMatch
-        } else {
-            ArcadeState::Open
-        },
-        next_entry,
-        lang: sh.cfg.lang.clone(),
-        room: false,
+    let (arcades, vs) = if rooms_0506 {
+        let rooms = {
+            let mut st = lock(&sh.state);
+            expire(sh, &mut st, now);
+            st.arcades.listed(Kind::Wccf0506)
+        };
+        (rooms, Vec::<VsRoom>::new())
+    } else {
+        let (seats, vs, rooms) = {
+            let mut st = lock(&sh.state);
+            expire(sh, &mut st, now);
+            (
+                // the larger, not the sum: one PC may hold a seat lease and a card on the game server
+                used(sh, &st)
+                    .len()
+                    .max(sh.cfg.sessions.as_ref().map_or(0, |s| s.cards()))
+                    .min(SEATS.count()) as u8,
+                st.rooms.iter().map(vs_room).collect(),
+                st.arcades.listed(Kind::Arcade),
+            )
+        };
+        let (phase, next_entry) = lock(&sh.in_game).phase(now);
+        let arcade = Arcade {
+            id: sh.arcade_id.clone(),
+            name: sh.cfg.name.chars().take(24).collect(),
+            seats,
+            max: SEATS.count() as u8,
+            // Control's states: 0 boot, 1 ENTRY (seats open), 2 CR_DATA_WAIT, 3 MATCHING_WAIT, 4 MATCHING, 5 GAME,
+            // 6 GAME_RESULT_WAIT, 7 GAME_RESULT. From 2 to 6 a PC that connects waits for the next ENTRY; in 7 and 1 it
+            // can sit down, so those stay OPEN.
+            state: if seats >= 8 {
+                ArcadeState::Full
+            } else if phase.is_some_and(|p| (2..=6).contains(&p)) {
+                ArcadeState::InMatch
+            } else {
+                ArcadeState::Open
+            },
+            next_entry,
+            lang: sh.cfg.lang.clone(),
+            room: false,
+        };
+        (std::iter::once(arcade).chain(rooms).collect(), vs)
     };
     let answer = Lobby {
         v: lobby::VERSION,
-        edition: sh.cfg.edition.name().into(),
+        edition: if rooms_0506 {
+            lobby::LOBBY_0506.into()
+        } else {
+            own.into()
+        },
         at: unix_now(),
-        arcades: std::iter::once(arcade).chain(rooms).collect(),
+        arcades,
         vs,
         notice: notice(sh, unix_now()),
     }
     .line();
     debug_assert!(answer.len() <= lobby::MAX_ANSWER);
-    *cache = Some((now, answer.clone()));
+    cache.insert(edition.to_owned(), (now, answer.clone()));
+    drop(cache);
     out.write_all(answer.as_bytes())
 }
 
@@ -1236,6 +1356,8 @@ fn create_arcade(
     public: bool,
     name: String,
     seatless: bool,
+    kind: Kind,
+    max: u8,
     out: &mut TcpStream,
 ) -> io::Result<()> {
     if !crate::arcade_room::valid_id(host) {
@@ -1309,6 +1431,8 @@ fn create_arcade(
         ticket,
         now + sh.cfg.reserve_lease,
         seatless,
+        kind,
+        max,
     );
     (sh.log)(&format!(
         "arcade room {code}: made{} - {} arcade rooms",
@@ -1319,13 +1443,14 @@ fn create_arcade(
     out.write_all(reply.line().as_bytes())
 }
 
-/// `JOIN CODE|ID [n]` -> `TICKET t n`, `FULL`, `TAKEN` or `CLOSED`: a guest seat in an arcade room, by its code or a
-/// listed room's id; a private room's id counts as a wrong code.
+/// `JOIN [0506] CODE|ID [n]` -> `TICKET t n`, `FULL`, `TAKEN` or `CLOSED`: a guest seat in a `kind` room, by its
+/// code or a listed room's id; a private room's id counts as a wrong code, and another kind's room as no room.
 fn join_arcade(
     sh: &Shared,
     ip: &str,
     code: &str,
     seat: Option<u8>,
+    kind: Kind,
     out: &mut TcpStream,
 ) -> io::Result<()> {
     let now = Instant::now();
@@ -1345,7 +1470,7 @@ fn join_arcade(
     }
     let reply = st
         .arcades
-        .join(code, seat, random_hex(8), now + sh.cfg.reserve_lease);
+        .join(kind, code, seat, random_hex(8), now + sh.cfg.reserve_lease);
     if reply == Reserved::Closed {
         mine.1 += 1;
         all.1 += 1;
