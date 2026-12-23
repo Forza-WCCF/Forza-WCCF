@@ -8,6 +8,12 @@
 //! `DIR\wccf\`, so online files already there stay untouched at every host start; `control.dat` is copied to
 //! [`SEASON_BACKUP`] first.
 //!
+//! Online play always uses the original players and stats: `control.exe`, `match.exe` and
+//! `data\player\playerdata_data.bin` (with the SHA-256 in [`ORIGINAL_SERVER_FILES`]) are taken from `DIR\wccf\` when
+//! they are the originals, else from `DIR\..\Studio\Originali\wccf\` when Player Studio's backup is (see
+//! [`resolve_originals`]); an edited file with no original backup stops the host start before anything runs with
+//! [`PrepareError::Edited`]. Nothing in `DIR\wccf\` or `Studio\` is written.
+//!
 //! The config edits keep every byte outside the changed lines (the Japanese comments stay in their original bytes,
 //! CRLF or LF as the file has them): `Hostname 127.0.0.1` and `127.0.0.11`..`127.0.0.18` once each (appended when
 //! missing), `Projector 0`, `Satellite N`, and `VarDir`, `PatchWorkingDir` and `PatchExecDir` relative to the
@@ -18,10 +24,12 @@
 //! writes the satellite's node into it on first boot. It is written only when missing and never overwritten.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+use sha2::{Digest, Sha256};
 
 /// The online season's file as it was before this host start, beside `control.dat`.
 pub const SEASON_BACKUP: &str = "control.dat.bak";
@@ -31,6 +39,89 @@ const HERE: &str = "./";
 pub const EEPROM_FILE: &str = "wccf420e.zip.eeprom";
 /// The port `control.exe` listens on once the server is up.
 pub const CONTROL_PORT: u16 = 59101;
+
+/// The three server files online play takes only from their original bytes, relative to `DIR\wccf\`, and their
+/// SHA-256: the original players and stats.
+pub const ORIGINAL_SERVER_FILES: [(&str, &str); 3] = [
+    (
+        "control.exe",
+        "334141067cca0e9291199cb24609fed67c61eabfcdec653ce0fcde18544a31b7",
+    ),
+    (
+        "match.exe",
+        "71d6629ebe760247ad8695ca0295168f7cf769c7bd170d50f4a4b4281c427ce5",
+    ),
+    (
+        "data/player/playerdata_data.bin",
+        "4f05b1eec97a880ca3855cda17258a24f07d7b0552dff852741d7ca6102d4053",
+    ),
+];
+
+/// A file's SHA-256 as lowercase hex.
+pub fn sha256_file(path: &Path) -> io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let (mut hasher, mut buf) = (Sha256::new(), vec![0u8; 1 << 20]);
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(buf.get(..n).unwrap_or_default());
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+/// One original server file and the path this host start takes it from.
+#[derive(Debug, Clone)]
+pub struct Original {
+    /// Relative to `DIR\wccf\` and to `DIR\online\server\`.
+    rel: PathBuf,
+    /// `DIR\wccf\<rel>` or `DIR\..\Studio\Originali\wccf\<rel>`, whichever holds the original bytes.
+    source: PathBuf,
+    /// The expected SHA-256 as lowercase hex.
+    sha256: String,
+}
+
+/// For each `(file, sha256)` in `hashes`, the original path to use: `DIR\wccf\<file>` when its SHA-256 matches, else
+/// `DIR\..\Studio\Originali\wccf\<file>` when that one matches (Player Studio's backups); the first file that matches
+/// neither is [`PrepareError::Edited`], naming the file. Reads only.
+pub fn resolve_originals(
+    game: &Path,
+    hashes: &[(&str, &str)],
+) -> Result<Vec<Original>, PrepareError> {
+    let tree = game.join("wccf");
+    let backup = game
+        .join("..")
+        .join("Studio")
+        .join("Originali")
+        .join("wccf");
+    let mut out = Vec::with_capacity(hashes.len());
+    for (file, expected) in hashes {
+        let rel = PathBuf::from(file);
+        let expected = expected.to_ascii_lowercase();
+        let found = [tree.join(&rel), backup.join(&rel)]
+            .into_iter()
+            .find(|path| sha256_file(path).is_ok_and(|hash| hash == expected));
+        match found {
+            Some(source) => out.push(Original {
+                rel,
+                source,
+                sha256: expected,
+            }),
+            None => {
+                return Err(PrepareError::Edited(format!(
+                    "{}: not the original file",
+                    tree.join(&rel).display()
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
 
 /// The default settings record for `DIR\data\wccf420e.zip.eeprom`: the BIOS area is left zero for Flycast to fill,
 /// and the game's settings record (offsets 44 and 64, 20 bytes each) with header {CRC, size, padded size} at 36 and 40.
@@ -255,6 +346,7 @@ pub fn missing_server_file(game: &Path) -> Option<PathBuf> {
         "wccfd.exe",
         "control.exe",
         "match.exe",
+        "data/player/playerdata_data.bin",
         "wccfd.conf",
         "control.conf",
     ] {
@@ -270,6 +362,7 @@ pub fn missing_server_file(game: &Path) -> Option<PathBuf> {
 #[derive(Debug)]
 pub enum PrepareError {
     Missing(PathBuf),
+    Edited(String),
     Config(String),
     Io(String),
 }
@@ -278,6 +371,7 @@ impl std::fmt::Display for PrepareError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PrepareError::Missing(path) => write!(f, "{}: missing", path.display()),
+            PrepareError::Edited(e) => f.write_str(e),
             PrepareError::Config(e) => f.write_str(e),
             PrepareError::Io(e) => f.write_str(e),
         }
@@ -396,6 +490,29 @@ fn link_or_copy(src: &Path, dst: &Path) -> Result<(), PrepareError> {
     Ok(())
 }
 
+/// Hard-links an original `src` at `dst`, or copies it when a link fails. A file at `dst` stays only when it is a link
+/// to `src` or its bytes hash to `expected`; any other file, even one of the same size and time, is unlinked first.
+fn link_original(src: &Path, dst: &Path, expected: &str) -> Result<(), PrepareError> {
+    if let Ok(meta) = fs::symlink_metadata(dst) {
+        if meta.is_dir() {
+            return Err(PrepareError::Io(format!(
+                "{}: a folder is in the way",
+                dst.display()
+            )));
+        }
+        if meta.is_file()
+            && (same_file(src, dst) || sha256_file(dst).is_ok_and(|hash| hash == expected))
+        {
+            return Ok(());
+        }
+        fs::remove_file(dst).map_err(|e| io_error(dst, e))?;
+    }
+    if fs::hard_link(src, dst).is_err() {
+        fs::copy(src, dst).map_err(|e| io_error(src, e))?;
+    }
+    Ok(())
+}
+
 /// Paths that get a real copy rather than a hard link: the configs.
 fn is_copied(rel: &Path) -> bool {
     rel.file_name()
@@ -425,9 +542,18 @@ fn is_online_season(rel: &Path) -> bool {
     )
 }
 
-fn mirror_file(src: &Path, dst: &Path, rel: &Path, satellites: u8) -> Result<(), PrepareError> {
+fn mirror_file(
+    src: &Path,
+    dst: &Path,
+    rel: &Path,
+    satellites: u8,
+    originals: &[Original],
+) -> Result<(), PrepareError> {
     if is_online_season(rel) {
         return Ok(());
+    }
+    if let Some(original) = originals.iter().find(|original| original.rel == rel) {
+        return link_original(&original.source, dst, &original.sha256);
     }
     if !is_copied(rel) {
         return link_or_copy(src, dst);
@@ -451,6 +577,7 @@ fn mirror_dir(
     dir: &Path,
     target_root: &Path,
     satellites: u8,
+    originals: &[Original],
     stop: &AtomicBool,
 ) -> Result<(), PrepareError> {
     let entries = fs::read_dir(dir).map_err(|e| io_error(dir, e))?;
@@ -467,21 +594,23 @@ fn mirror_dir(
         let kind = entry.file_type().map_err(|e| io_error(&path, e))?;
         if kind.is_dir() {
             fs::create_dir_all(&dst).map_err(|e| io_error(&dst, e))?;
-            mirror_dir(root, &path, target_root, satellites, stop)?;
+            mirror_dir(root, &path, target_root, satellites, originals, stop)?;
         } else if kind.is_file() {
-            mirror_file(&path, &dst, rel, satellites)?;
+            mirror_file(&path, &dst, rel, satellites, originals)?;
         }
     }
     Ok(())
 }
 
 /// Makes `DIR\online\server\` from `DIR\wccf\` (see the module comment) and returns that folder's path.
-/// `satellites` (2-9) goes into `control.conf`'s `Satellite` line. `stop` ends it between two files (without hard links
-/// the copy is about 1 GB), with an error.
+/// `satellites` (2-9) goes into `control.conf`'s `Satellite` line. The originals in `originals` (from
+/// [`resolve_originals`]) come from their original path, not from an edited copy in `DIR\wccf\`. `stop` ends it
+/// between two files (without hard links the copy is about 1 GB), with an error.
 pub fn prepare_server(
     game: &Path,
     satellites: u8,
     stop: &AtomicBool,
+    originals: &[Original],
 ) -> Result<PathBuf, PrepareError> {
     if let Some(path) = missing_server_file(game) {
         return Err(PrepareError::Missing(path));
@@ -497,7 +626,7 @@ pub fn prepare_server(
     if fs::metadata(&season).is_ok_and(|m| m.len() > 0) {
         fs::copy(&season, server.join(SEASON_BACKUP)).map_err(|e| io_error(&season, e))?;
     }
-    mirror_dir(&source, &source, &server, satellites, stop)?;
+    mirror_dir(&source, &source, &server, satellites, originals, stop)?;
     Ok(server)
 }
 
@@ -855,10 +984,12 @@ mod tests {
         fs::create_dir_all(source.join("log")).unwrap();
         fs::create_dir_all(server.join("store")).unwrap();
         fs::create_dir_all(server.join("log")).unwrap();
+        fs::create_dir_all(source.join("data").join("player")).unwrap();
         for (name, bytes) in [
             ("wccfd.exe", b"MZ".as_slice()),
             ("control.exe", b"MZ"),
             ("match.exe", b"MZ"),
+            ("data/player/playerdata_data.bin", b"MZ"),
             ("wccfd.conf", &wccfd_sample("\r\n")[..]),
             ("control.conf", &control_sample("\r\n")[..]),
         ] {
@@ -870,8 +1001,26 @@ mod tests {
         fs::write(server.join("control.dat"), b"online season").unwrap();
         fs::write(server.join("store").join("season.dat"), b"online store").unwrap();
         fs::write(server.join("log").join("wccfd.log"), b"online log").unwrap();
+        let control_hash = sha256_file(&source.join("control.exe")).unwrap();
+        let match_hash = sha256_file(&source.join("match.exe")).unwrap();
+        let playerdata_hash = sha256_file(
+            &source
+                .join("data")
+                .join("player")
+                .join("playerdata_data.bin"),
+        )
+        .unwrap();
+        let originals = resolve_originals(
+            &dir,
+            &[
+                ("control.exe", control_hash.as_str()),
+                ("match.exe", match_hash.as_str()),
+                ("data/player/playerdata_data.bin", playerdata_hash.as_str()),
+            ],
+        )
+        .unwrap();
         for _ in 0..2 {
-            prepare_server(&dir, 2, &AtomicBool::new(false)).unwrap();
+            prepare_server(&dir, 2, &AtomicBool::new(false), &originals).unwrap();
             assert_eq!(
                 fs::read(server.join("control.dat")).unwrap(),
                 b"online season"
@@ -888,7 +1037,7 @@ mod tests {
         // the season is copied before each start, and an emptied file never replaces the good copy
         for (now, kept) in [("newer", "newer"), ("", "newer")] {
             fs::write(server.join("control.dat"), now).unwrap();
-            prepare_server(&dir, 2, &AtomicBool::new(false)).unwrap();
+            prepare_server(&dir, 2, &AtomicBool::new(false), &originals).unwrap();
             let copy = fs::read_to_string(server.join(SEASON_BACKUP)).unwrap();
             assert_eq!(copy, kept);
         }
@@ -921,7 +1070,7 @@ mod tests {
         assert!(!is_online_season(Path::new("control.exe")));
 
         let stop = AtomicBool::new(true);
-        assert!(mirror_dir(&dir, &dir, &dir.join("out"), 2, &stop).is_err());
+        assert!(mirror_dir(&dir, &dir, &dir.join("out"), 2, &[], &stop).is_err());
         assert!(!dir.join("out").exists());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -990,5 +1139,232 @@ mod tests {
             std::env::temp_dir().join(format!("vslink_naomi_host_{name}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir
+    }
+
+    // Small stand-ins for the three original server files, all of different sizes from each other; each edited copy has
+    // the original's length, so a size check alone would let it through.
+    const ORIGINAL_CONTROL: &[u8] = b"control original";
+    const EDITED_CONTROL: &[u8] = b"control EDITED!!";
+    const ORIGINAL_MATCH: &[u8] = b"match original";
+    const EDITED_MATCH: &[u8] = b"match EDITED!!";
+    const ORIGINAL_PLAYERDATA: &[u8] = b"playerdata original";
+    const EDITED_PLAYERDATA: &[u8] = b"playerdata EDITED!!";
+
+    fn hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn fake_hashes() -> [(String, String); 3] {
+        [
+            ("control.exe".into(), hex(ORIGINAL_CONTROL)),
+            ("match.exe".into(), hex(ORIGINAL_MATCH)),
+            (
+                "data/player/playerdata_data.bin".into(),
+                hex(ORIGINAL_PLAYERDATA),
+            ),
+        ]
+    }
+
+    fn hashes(table: &[(String, String)]) -> Vec<(&str, &str)> {
+        table
+            .iter()
+            .map(|(file, hash)| (file.as_str(), hash.as_str()))
+            .collect()
+    }
+
+    fn snapshot(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        fn walk(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(root, &path, out);
+                } else {
+                    let rel = path.strip_prefix(root).unwrap();
+                    out.insert(
+                        rel.to_string_lossy().replace('\\', "/"),
+                        fs::read(&path).unwrap(),
+                    );
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(dir, dir, &mut out);
+        out
+    }
+
+    fn fake_originals_game(
+        name: &str,
+        control: &[u8],
+        match_file: &[u8],
+        playerdata: &[u8],
+    ) -> PathBuf {
+        let root = temp(name);
+        let wccf = root.join("Gioco").join("wccf");
+        fs::create_dir_all(wccf.join("data").join("player")).unwrap();
+        fs::write(wccf.join("wccfd.exe"), b"fake server").unwrap();
+        fs::write(wccf.join("control.exe"), control).unwrap();
+        fs::write(wccf.join("match.exe"), match_file).unwrap();
+        fs::write(
+            wccf.join("data").join("player").join("playerdata_data.bin"),
+            playerdata,
+        )
+        .unwrap();
+        fs::write(wccf.join("wccfd.conf"), wccfd_sample("\r\n")).unwrap();
+        fs::write(wccf.join("control.conf"), control_sample("\r\n")).unwrap();
+        fs::write(wccf.join("common.conf"), b"Language\t1\r\n").unwrap();
+        root.join("Gioco")
+    }
+
+    fn studio_backup(game: &Path) -> PathBuf {
+        game.join("..")
+            .join("Studio")
+            .join("Originali")
+            .join("wccf")
+    }
+
+    #[test]
+    fn originals_are_used_from_wccf_and_nothing_is_written_there_or_in_studio() {
+        assert_eq!(ORIGINAL_CONTROL.len(), EDITED_CONTROL.len());
+        assert_eq!(ORIGINAL_MATCH.len(), EDITED_MATCH.len());
+        assert_eq!(ORIGINAL_PLAYERDATA.len(), EDITED_PLAYERDATA.len());
+        let game = fake_originals_game(
+            "use-originals",
+            ORIGINAL_CONTROL,
+            ORIGINAL_MATCH,
+            ORIGINAL_PLAYERDATA,
+        );
+        let backup = studio_backup(&game);
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("control.exe"), EDITED_CONTROL).unwrap();
+        let wccf_before = snapshot(&game.join("wccf"));
+        let studio_before = snapshot(&game.join("..").join("Studio"));
+        let table = fake_hashes();
+        let refs = hashes(&table);
+        let originals = resolve_originals(&game, &refs).unwrap();
+        assert_eq!(originals.len(), 3);
+        assert_eq!(originals[0].source, game.join("wccf").join("control.exe"));
+        let server = prepare_server(&game, 2, &AtomicBool::new(false), &originals).unwrap();
+        assert_eq!(
+            fs::read(server.join("control.exe")).unwrap(),
+            ORIGINAL_CONTROL
+        );
+        assert_eq!(fs::read(server.join("match.exe")).unwrap(), ORIGINAL_MATCH);
+        assert_eq!(
+            fs::read(
+                server
+                    .join("data")
+                    .join("player")
+                    .join("playerdata_data.bin")
+            )
+            .unwrap(),
+            ORIGINAL_PLAYERDATA
+        );
+        assert_eq!(snapshot(&game.join("wccf")), wccf_before);
+        assert_eq!(snapshot(&game.join("..").join("Studio")), studio_before);
+        let _ = fs::remove_dir_all(game.parent().unwrap());
+    }
+
+    #[test]
+    fn an_edited_original_is_replaced_from_the_studio_backup() {
+        let game = fake_originals_game(
+            "studio-backup",
+            EDITED_CONTROL,
+            EDITED_MATCH,
+            ORIGINAL_PLAYERDATA,
+        );
+        let backup = studio_backup(&game);
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("control.exe"), ORIGINAL_CONTROL).unwrap();
+        fs::write(backup.join("match.exe"), ORIGINAL_MATCH).unwrap();
+        let wccf_before = snapshot(&game.join("wccf"));
+        let studio_before = snapshot(&game.join("..").join("Studio"));
+        let table = fake_hashes();
+        let refs = hashes(&table);
+        let originals = resolve_originals(&game, &refs).unwrap();
+        assert_eq!(originals[0].source, backup.join("control.exe"));
+        assert_eq!(originals[1].source, backup.join("match.exe"));
+        assert_eq!(
+            originals[2].source,
+            game.join("wccf")
+                .join("data")
+                .join("player")
+                .join("playerdata_data.bin")
+        );
+        let server = prepare_server(&game, 2, &AtomicBool::new(false), &originals).unwrap();
+        assert_eq!(
+            fs::read(server.join("control.exe")).unwrap(),
+            ORIGINAL_CONTROL
+        );
+        assert_eq!(fs::read(server.join("match.exe")).unwrap(), ORIGINAL_MATCH);
+        assert_eq!(
+            fs::read(game.join("wccf").join("control.exe")).unwrap(),
+            EDITED_CONTROL,
+            "the edited copy in wccf\\ stays as the player left it"
+        );
+        assert_eq!(snapshot(&game.join("wccf")), wccf_before);
+        assert_eq!(snapshot(&game.join("..").join("Studio")), studio_before);
+        let _ = fs::remove_dir_all(game.parent().unwrap());
+    }
+
+    #[test]
+    fn an_edited_original_without_a_backup_is_refused_before_anything_is_written() {
+        let game = fake_originals_game(
+            "edited-refused",
+            ORIGINAL_CONTROL,
+            EDITED_MATCH,
+            ORIGINAL_PLAYERDATA,
+        );
+        let table = fake_hashes();
+        let refs = hashes(&table);
+        let error = resolve_originals(&game, &refs).unwrap_err();
+        assert!(matches!(error, PrepareError::Edited(_)), "{error}");
+        let message = error.to_string();
+        assert!(message.contains("match.exe"), "{message}");
+        assert!(
+            !game.join("online").exists(),
+            "nothing is made for an edited server file"
+        );
+        let _ = fs::remove_dir_all(game.parent().unwrap());
+    }
+
+    #[test]
+    fn an_edited_file_in_the_online_folder_is_replaced_even_with_the_same_size_and_time() {
+        let game = fake_originals_game(
+            "online-leftover",
+            ORIGINAL_CONTROL,
+            ORIGINAL_MATCH,
+            ORIGINAL_PLAYERDATA,
+        );
+        let table = fake_hashes();
+        let refs = hashes(&table);
+        let originals = resolve_originals(&game, &refs).unwrap();
+        let server = prepare_server(&game, 2, &AtomicBool::new(false), &originals).unwrap();
+        let wccf_before = snapshot(&game.join("wccf"));
+        for (name, edited) in [("control.exe", EDITED_CONTROL), ("match.exe", EDITED_MATCH)] {
+            let dst = server.join(name);
+            let source = game.join("wccf").join(name);
+            fs::remove_file(&dst).unwrap();
+            fs::write(&dst, edited).unwrap();
+            let time = fs::metadata(&source).unwrap().modified().unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&dst)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+            assert_eq!(fs::metadata(&dst).unwrap().len(), edited.len() as u64);
+        }
+        prepare_server(&game, 2, &AtomicBool::new(false), &originals).unwrap();
+        assert_eq!(
+            fs::read(server.join("control.exe")).unwrap(),
+            ORIGINAL_CONTROL
+        );
+        assert_eq!(fs::read(server.join("match.exe")).unwrap(), ORIGINAL_MATCH);
+        assert_eq!(snapshot(&game.join("wccf")), wccf_before);
+        let _ = fs::remove_dir_all(game.parent().unwrap());
     }
 }

@@ -5,7 +5,7 @@
 //!     wccf0506-link rooms [--lobby HOST:PORT]
 //!     wccf0506-link host --key FILE [--relay-url URL]
 //!     wccf0506-link join --host ID --seat N --key FILE [--relay-url URL]
-//!     wccf0506-link host --game DIR --players N --key FILE [--name NAME] [--private] [--lobby HOST:PORT] [--relay-url URL] [--relay-ca FILE]
+//!     wccf0506-link host --game DIR --players N --key FILE [--name NAME] [--public] [--lobby HOST:PORT] [--relay-url URL] [--relay-ca FILE]
 //!     wccf0506-link join --game DIR (--room ID | --code CODE) --key FILE [--lobby HOST:PORT] [--relay-url URL] [--relay-ca FILE]
 //!     wccf0506-link join --game DIR --host ID --seat N --key FILE [--relay-url URL] [--relay-ca FILE]
 //!
@@ -19,10 +19,13 @@
 //!
 //!     host: makes DIR\online\server\ from DIR\wccf\, starts `wccfd.exe start` (its windows hidden, in a kill-on-close
 //!           job with control.exe and match.exe), writes DIR\data\wccf420e.zip.eeprom when missing, makes a 2005-06 room at the
-//!           lobby once control.exe listens on 59101 (`CREATE 0506`, MAX = players - 1, public unless `--private`;
-//!           the tunnel, under an id made for this start, admits only the guests the room names, on the room's seats),
-//!           starts the tunnel, and prints
+//!           lobby once control.exe listens on 59101 (`CREATE 0506`, MAX = players - 1, private unless `--public`;
+//!           `--private` is still accepted and changes nothing; the tunnel, under an id made for this start, admits
+//!           only the guests the room names, on the room's seats), starts the tunnel, and prints
 //!           `{"event":"ready","node":10,"server":"127.0.0.1","room":"..","code":".."}`.
+//!           Online play uses only the original players and stats: `control.exe`, `match.exe` and
+//!           `data\player\playerdata_data.bin` must match [`vslink::naomi_host::ORIGINAL_SERVER_FILES`] in DIR\wccf\ or
+//!           in DIR\..\Studio\Originali\wccf\; otherwise it stops with `edited_server` before starting anything.
 //!     join (--room ID | --code CODE): writes the EEPROM when missing, takes a seat (`JOIN 0506`, then `SHOP` with
 //!           this PC's tunnel id), starts the tunnel and prints `{"event":"ready","node":10+seat,"server":"127.0.0.1"}`
 //!           with the seat the host gave, which may be another than the lobby's.
@@ -105,6 +108,34 @@ fn seat(args: &[String]) -> Result<u8, String> {
         return Err(format!("--seat {s}: not a seat 1-{}", naomi::MAX_GUESTS));
     }
     Ok(n)
+}
+
+/// The original server files' SHA-256 a host start checks: [`naomi_host::ORIGINAL_SERVER_FILES`], or
+/// `VSLINK_TEST_SERVER_HASHES` (tests only), a `;` list of `file=hex` pairs for the same three files, so tests can host
+/// a fake game folder. Anything else falls back to the real hashes.
+fn original_hashes() -> Vec<(String, String)> {
+    let real = || {
+        naomi_host::ORIGINAL_SERVER_FILES
+            .iter()
+            .map(|(file, hash)| ((*file).to_owned(), (*hash).to_owned()))
+            .collect::<Vec<_>>()
+    };
+    let Some(text) = std::env::var_os("VSLINK_TEST_SERVER_HASHES") else {
+        return real();
+    };
+    let parsed: Vec<(String, String)> = text
+        .to_string_lossy()
+        .split(';')
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(file, hash)| (file.trim().to_owned(), hash.trim().to_ascii_lowercase()))
+        .collect();
+    let valid = parsed.len() == naomi_host::ORIGINAL_SERVER_FILES.len()
+        && naomi_host::ORIGINAL_SERVER_FILES.iter().all(|(name, _)| {
+            parsed.iter().any(|(file, hash)| {
+                file == name && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        });
+    if valid { parsed } else { real() }
 }
 
 /// `VSLINK_DELAY_MS` (tests only): milliseconds added to the tunnel's round trip, 0-2000; anything else is none.
@@ -462,6 +493,15 @@ impl Drop for Beat {
     }
 }
 
+fn prepare_error_code(error: &PrepareError) -> ErrorCode {
+    match error {
+        PrepareError::Missing(_) => ErrorCode::MissingFile,
+        PrepareError::Edited(_) => ErrorCode::EditedServer,
+        PrepareError::Config(_) => ErrorCode::Config,
+        PrepareError::Io(_) => ErrorCode::Io,
+    }
+}
+
 fn host_game(args: &[String]) -> Result<(), String> {
     on_stop();
     let key = PathBuf::from(need(args, "--key").map_err(|e| game_error(ErrorCode::Usage, e))?);
@@ -483,7 +523,8 @@ fn host_game(args: &[String]) -> Result<(), String> {
     };
     let max = players - 1;
     let name = value(args, "--name").unwrap_or("").to_owned();
-    let public = !args.iter().any(|a| a == "--private");
+    // private unless --public; --private is still accepted and changes nothing
+    let public = args.iter().any(|a| a == "--public");
     if !game.is_dir() {
         return Err(game_error(
             ErrorCode::MissingFile,
@@ -496,6 +537,14 @@ fn host_game(args: &[String]) -> Result<(), String> {
             format!("{}: missing", path.display()),
         ));
     }
+    // the original players and stats, before anything is written or started
+    let hashes = original_hashes();
+    let hash_refs: Vec<(&str, &str)> = hashes
+        .iter()
+        .map(|(file, hash)| (file.as_str(), hash.as_str()))
+        .collect();
+    let originals = naomi_host::resolve_originals(&game, &hash_refs)
+        .map_err(|e| game_error(prepare_error_code(&e), e.to_string()))?;
     if let Some(procs) = naomi_host::running_server_process() {
         return Err(game_error(
             ErrorCode::AlreadyRunning,
@@ -526,14 +575,10 @@ fn host_game(args: &[String]) -> Result<(), String> {
     let secret = naomi::SecretKey::generate();
     let host_id = naomi::id_text(secret.public().as_bytes());
     let log = file_log(&key).map_err(|e| game_error(ErrorCode::Io, e))?;
-    let server = match naomi_host::prepare_server(&game, players, &STOP) {
+    let server = match naomi_host::prepare_server(&game, players, &STOP, &originals) {
         Ok(server) => server,
         Err(e) => {
-            let code = match &e {
-                PrepareError::Missing(_) => ErrorCode::MissingFile,
-                PrepareError::Config(_) => ErrorCode::Config,
-                PrepareError::Io(_) => ErrorCode::Io,
-            };
+            let code = prepare_error_code(&e);
             return Err(game_error(code, e.to_string()));
         }
     };
@@ -815,7 +860,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let cmd = args.first().map(String::as_str);
     if !matches!(cmd, Some("id" | "rooms" | "host" | "join")) {
         return Err(
-            "usage: wccf0506-link id --key FILE | rooms [--lobby HOST:PORT] | host --key FILE [--relay-url URL] | host --game DIR --players 2-9 --key FILE [--name NAME] [--private] [--lobby HOST:PORT] [--relay-url URL] | join --host ID --seat N --key FILE [--relay-url URL] | join --game DIR (--room ID | --code CODE) --key FILE [--lobby HOST:PORT] [--relay-url URL] | join --game DIR --host ID --seat N --key FILE [--relay-url URL] (only against a host started without a room)"
+            "usage: wccf0506-link id --key FILE | rooms [--lobby HOST:PORT] | host --key FILE [--relay-url URL] | host --game DIR --players 2-9 --key FILE [--name NAME] [--public] [--lobby HOST:PORT] [--relay-url URL] | join --host ID --seat N --key FILE [--relay-url URL] | join --game DIR (--room ID | --code CODE) --key FILE [--lobby HOST:PORT] [--relay-url URL] | join --game DIR --host ID --seat N --key FILE [--relay-url URL] (only against a host started without a room)"
                 .into(),
         );
     }
