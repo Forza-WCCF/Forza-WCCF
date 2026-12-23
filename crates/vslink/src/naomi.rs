@@ -78,6 +78,15 @@ const INSIST: u8 = 1;
 const MAX_STREAMS: usize = 64;
 /// Bytes one connection may leave unread here, over all its streams.
 const RECEIVE_WINDOW: u32 = 8 << 20;
+/// Bytes one stream may leave unread here: what the other side may put on the line before this side reads it. The
+/// library's 1.25 MB let a slow line hold about 20 s of match frames; 48 KB is 0.8 s at 60 KB/s and carries 123 KB/s
+/// at a 400 ms round trip against the match's 83 KB/s (33 KB is the bare minimum; 36 KB dropped a frame in test).
+const STREAM_RECEIVE_WINDOW: u32 = 48 * 1024;
+/// Host: receive buffer on the socket to a match port (59000-59008), so raw frames wait about one frame there before
+/// the tunnel reads them.
+const MATCH_RECEIVE_WINDOW: usize = 8 * 1024;
+/// The match ports (`match.exe` instances) the host connects to.
+const MATCH_PORTS: std::ops::RangeInclusive<u16> = 59000..=59008;
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
 /// Above the game's 30 s silence error (2001).
 const IDLE: Duration = Duration::from_secs(60);
@@ -746,6 +755,9 @@ async fn connect_from(src: Ipv4Addr, dst: SocketAddr) -> io::Result<TcpStream> {
         Some(socket2::Protocol::TCP),
     )?;
     socket.set_nonblocking(true)?;
+    if MATCH_PORTS.contains(&dst.port()) {
+        socket.set_recv_buffer_size(MATCH_RECEIVE_WINDOW)?;
+    }
     let bind = SocketAddr::from((src, 0));
     socket.bind(&bind.into())?;
     let stream: std::net::TcpStream = socket.into();
@@ -989,6 +1001,7 @@ async fn start(cfg: NaomiConfig, lost: Arc<AtomicBool>) -> io::Result<Started> {
         .max_concurrent_uni_streams(VarInt::from_u32(0))
         .datagram_receive_buffer_size(None)
         .receive_window(VarInt::from_u32(RECEIVE_WINDOW))
+        .stream_receive_window(VarInt::from_u32(STREAM_RECEIVE_WINDOW))
         .build();
     let mut b = Endpoint::builder(presets::Minimal)
         .secret_key(match cfg.secret {
