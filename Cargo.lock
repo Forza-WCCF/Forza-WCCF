@@ -7134,6 +7134,7 @@ dependencies = [
  "rustls-pki-types",
  "same-file",
  "serde_json",
+ "sha2",
  "socket2",
  "tokio",
  "windows-sys 0.61.2",

@@ -8,6 +8,9 @@ pub enum ErrorCode {
     Usage,
     /// Host, join: the game folder, or on a host a file of its server, is not there.
     MissingFile,
+    /// Host: a server file (`control.exe`, `match.exe`, `playerdata_data.bin`) is not the original and no original
+    /// backup is in `Studio\Originali\wccf\`.
+    EditedServer,
     /// Host, join: a WCCF 2005-06 server program, or this program's own host or join, already runs on this PC.
     AlreadyRunning,
     /// Host: the lobby holds a live room for this host already.
@@ -49,6 +52,7 @@ impl ErrorCode {
         match self {
             ErrorCode::Usage => "usage",
             ErrorCode::MissingFile => "missing_file",
+            ErrorCode::EditedServer => "edited_server",
             ErrorCode::AlreadyRunning => "already_running",
             ErrorCode::AlreadyHosting => "already_hosting",
             ErrorCode::Config => "config",

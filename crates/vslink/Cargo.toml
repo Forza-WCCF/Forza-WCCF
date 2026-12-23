@@ -22,6 +22,8 @@ socket2 = "0.6"
 serde_json.workspace = true
 # naomi_host: whether two paths are the same file (a hard link that must be removed, not written)
 same-file = "1.0.6"
+# naomi_host: the original server files online play requires (control.exe, match.exe, playerdata_data.bin)
+sha2.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # wccf0506-link --game: the kill-on-close job holding wccfd.exe, control.exe and match.exe

@@ -15,6 +15,7 @@ use forza_server::desk::{DeskConfig, start as start_desk};
 use forza_server::{Edition, Handle};
 use iroh::tls::CaTlsConfig;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -169,20 +170,47 @@ fn temp_game(name: &str) -> PathBuf {
     dir
 }
 
+// The fake game's three original server files; `VSLINK_TEST_SERVER_HASHES` tells the host binary to expect these.
+const FAKE_CONTROL: &[u8] = b"control stand-in";
+const FAKE_MATCH: &[u8] = b"match stand-in";
+const FAKE_PLAYERDATA: &[u8] = b"playerdata stand-in";
+
 fn write_fake_game(dir: &Path) {
     let wccf = dir.join("wccf");
-    fs::create_dir_all(wccf.join("data")).unwrap();
+    fs::create_dir_all(wccf.join("data").join("player")).unwrap();
     let me = std::env::current_exe().unwrap();
     let fake = wccf.join("wccfd.exe");
     if fs::hard_link(&me, &fake).is_err() {
         fs::copy(&me, &fake).unwrap();
     }
-    fs::write(wccf.join("control.exe"), b"control stand-in").unwrap();
-    fs::write(wccf.join("match.exe"), b"match stand-in").unwrap();
+    fs::write(wccf.join("control.exe"), FAKE_CONTROL).unwrap();
+    fs::write(wccf.join("match.exe"), FAKE_MATCH).unwrap();
+    fs::write(
+        wccf.join("data").join("player").join("playerdata_data.bin"),
+        FAKE_PLAYERDATA,
+    )
+    .unwrap();
     fs::write(wccf.join("wccfd.conf"), sample_wccfd_conf()).unwrap();
     fs::write(wccf.join("control.conf"), sample_control_conf()).unwrap();
     fs::write(wccf.join("common.conf"), b"Language\t1\r\nGameMode\t0\r\n").unwrap();
     fs::write(wccf.join("data").join("team.bin"), b"team data").unwrap();
+}
+
+fn fake_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The host binary's test-only hash override for `write_fake_game`'s three original files.
+fn fake_hashes() -> String {
+    format!(
+        "control.exe={};match.exe={};data/player/playerdata_data.bin={}",
+        fake_hex(FAKE_CONTROL),
+        fake_hex(FAKE_MATCH),
+        fake_hex(FAKE_PLAYERDATA)
+    )
 }
 
 fn listening(port: u16) -> bool {
@@ -398,6 +426,7 @@ impl HostProc {
             .args(["--lobby", &lobby.to_string()])
             .args(extra)
             .env(FAKE_ENV, "1")
+            .env("VSLINK_TEST_SERVER_HASHES", fake_hashes())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -725,6 +754,7 @@ fn refuses_running_program_or_missing_files() {
         .arg(&dir)
         .args(["--players", "2", "--key"])
         .arg(&key)
+        .env("VSLINK_TEST_SERVER_HASHES", fake_hashes())
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -758,6 +788,7 @@ fn rooms_host_two_guests_by_id_and_code_round_trip_and_stop() {
         &[
             "--name",
             "Sala E2E",
+            "--public",
             "--relay-url",
             relay.url.as_str(),
             "--relay-ca",
@@ -870,6 +901,7 @@ fn desk_restart_keeps_guests_and_makes_a_new_room() {
         proxy_addr,
         3,
         &[
+            "--public",
             "--relay-url",
             relay.url.as_str(),
             "--relay-ca",
@@ -1006,49 +1038,88 @@ fn host_room_errors_at_start() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// `--private`: the room is not in `rooms`, but its code still joins.
+/// Acceptance 2: a room is private by default (`--private` stays accepted and changes nothing) and listed in `rooms`
+/// only with `--public`. The private room's code still joins.
 #[test]
-fn host_private_room_is_not_listed_and_its_code_joins() {
+fn host_rooms_are_private_by_default_and_public_only_with_the_flag() {
     let _lock = lock_fixed_ports();
     let d = desk();
     let addr = d.addr();
-    let dir = temp_game("private-host");
-    write_fake_game(&dir);
-    let key = dir.join("online").join("host.key");
-    let mut host = HostProc::spawn_args(&dir, &key, addr, 2, &["--private"]);
-    let ready = host.next_event(Duration::from_secs(90));
-    assert_eq!(ready["event"], "ready", "{ready}");
-    let room_id = ready["room"].as_str().expect("room id").to_owned();
-    let code = ready["code"].as_str().expect("room code").to_owned();
+    for (name, extra, public) in [
+        ("private-default", &[][..], false),
+        ("private-flag", &["--private"][..], false),
+        ("public-flag", &["--public"][..], true),
+    ] {
+        let dir = temp_game(name);
+        write_fake_game(&dir);
+        let key = dir.join("online").join("host.key");
+        let mut host = HostProc::spawn_args(&dir, &key, addr, 2, extra);
+        let ready = host.next_event(Duration::from_secs(90));
+        assert_eq!(ready["event"], "ready", "{name}: {ready}");
+        let room_id = ready["room"].as_str().expect("room id").to_owned();
+        let code = ready["code"].as_str().expect("room code").to_owned();
 
-    let out = Command::new(BIN)
-        .args(["rooms", "--lobby"])
-        .arg(addr.to_string())
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    let text = String::from_utf8_lossy(&out.stdout);
-    let rooms: Value = serde_json::from_str(text.lines().next().expect("rooms line")).unwrap();
-    assert!(
-        rooms["rooms"]
+        let out = Command::new(BIN)
+            .args(["rooms", "--lobby"])
+            .arg(addr.to_string())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let rooms: Value = serde_json::from_str(text.lines().next().expect("rooms line")).unwrap();
+        let listed = rooms["rooms"]
             .as_array()
             .unwrap()
             .iter()
-            .all(|r| r["id"] != room_id.as_str()),
-        "{rooms}"
+            .any(|r| r["id"] == room_id.as_str());
+        assert_eq!(listed, public, "{name}: {rooms}");
+
+        if !public {
+            let guest_key = dir.join("online").join("guest.key");
+            let own = naomi::own_id(&guest_key).unwrap();
+            let joined = room::join_room(addr, &code, &own).unwrap();
+            assert_eq!(joined.seat, 1);
+            assert!(lobby::release(addr, &joined.ticket).unwrap());
+        }
+
+        stop_and_check(&mut host);
+        eventually(
+            "fake server and child ended",
+            Duration::from_secs(10),
+            || !listening(59101) && !listening(59102),
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// Acceptance 1 (the binary): an edited server file with no original backup gives `edited_server` naming the file,
+/// exits 2 and starts nothing: no server, no online folder.
+#[test]
+fn refuses_an_edited_server_file_before_starting() {
+    let _lock = lock_fixed_ports();
+    let dir = temp_game("edited-server");
+    write_fake_game(&dir);
+    fs::write(dir.join("wccf").join("control.exe"), b"control EDITED!").unwrap();
+    let key = dir.join("online").join("host.key");
+    let out = Command::new(BIN)
+        .args(["host", "--game"])
+        .arg(&dir)
+        .args(["--players", "2", "--key"])
+        .arg(&key)
+        .env("VSLINK_TEST_SERVER_HASHES", fake_hashes())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(error_code(&out), "edited_server");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("control.exe"), "{text}");
+    assert!(
+        !listening(59101) && !listening(59102),
+        "a server was started for an edited file"
     );
-
-    let guest_key = dir.join("online").join("guest.key");
-    let own = naomi::own_id(&guest_key).unwrap();
-    let joined = room::join_room(addr, &code, &own).unwrap();
-    assert_eq!(joined.seat, 1);
-    assert!(lobby::release(addr, &joined.ticket).unwrap());
-
-    stop_and_check(&mut host);
-    eventually(
-        "fake server and child ended",
-        Duration::from_secs(10),
-        || !listening(59101) && !listening(59102),
+    assert!(
+        !dir.join("online").join("server").exists(),
+        "the online folder was made for an edited file"
     );
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1086,6 +1157,7 @@ fn host_stop_ends_in_time_when_the_lobby_hangs() {
         proxy.addr,
         2,
         &[
+            "--public",
             "--relay-url",
             relay.url.as_str(),
             "--relay-ca",
@@ -1146,13 +1218,9 @@ fn a_room_host_serves_only_its_seats_and_ports() {
     let dir = temp_game("max");
     write_fake_game(&dir);
     let online = dir.join("online");
-    let mut host = HostProc::spawn_args(
-        &dir,
-        &online.join("host.key"),
-        d.addr(),
-        2,
-        &relay_args(&relay),
-    );
+    let mut extra = relay_args(&relay).to_vec();
+    extra.push("--public");
+    let mut host = HostProc::spawn_args(&dir, &online.join("host.key"), d.addr(), 2, &extra);
     let ready = host.next_event(Duration::from_secs(90));
     assert_eq!(ready["event"], "ready", "{ready}");
     let key = online.join("guest.key");
@@ -1196,7 +1264,7 @@ fn host_works_at_once_after_a_crash_with_a_new_id() {
     let own = naomi::own_id(&dir.join("online").join("guest.key")).unwrap();
     let mut ids = Vec::new();
     for _ in 0..3 {
-        let mut host = HostProc::spawn(&dir, &key, d.addr());
+        let mut host = HostProc::spawn_args(&dir, &key, d.addr(), 2, &["--public"]);
         let ready = host.next_event(Duration::from_secs(90));
         assert_eq!(ready["event"], "ready", "{ready}");
         let joined = room::join_room(d.addr(), ready["room"].as_str().unwrap(), &own).unwrap();
