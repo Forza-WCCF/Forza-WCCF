@@ -6,7 +6,8 @@
 //! - 60 KB/s: the newest frame the guest gets stays within 2.5 s + round trip after start-up; frames are whole and in
 //!   rising order; some are skipped.
 //! - 400 ms round trip, no rate limit: all frames after the first 2 s arrive at the full 30 a second.
-//! - After a 0.5 s stall of the line, the age returns within 2 s.
+//! - After a 0.5 s stall, the age returns within 2 s on a line with room (120 KB/s) and stays within the 60 KB/s bound
+//!   on a full one.
 
 mod common;
 
@@ -32,6 +33,8 @@ const PERIOD: Duration = Duration::from_micros(33_333);
 const AFTER_STARTUP: u32 = 60;
 /// The slow line: 60 KB/s per direction.
 const SLOW_RATE: u64 = 60_000;
+/// A line with room: the match needs about 83 KB/s of it.
+const ROOMY_RATE: u64 = 120_000;
 /// One-way delay of each relay hop (host -> relay and relay -> guest): 5 ms a hop is 20 ms round trip, 100 ms a hop
 /// is 400 ms round trip.
 const SMALL_HOP: Duration = Duration::from_millis(5);
@@ -123,7 +126,7 @@ fn unix_ms() -> u64 {
 /// A simulated line in front of the relay: a byte rate per direction (`0` = none), a one-way delay per relay hop,
 /// and a pause switch.
 struct Line {
-    rate: u64,
+    rate: AtomicU64,
     delay: Duration,
     paused: AtomicBool,
 }
@@ -131,17 +134,19 @@ struct Line {
 impl Line {
     fn new(rate: u64, delay: Duration) -> Arc<Self> {
         Arc::new(Line {
-            rate,
+            rate: AtomicU64::new(rate),
             delay,
             paused: AtomicBool::new(false),
         })
     }
 
-    /// Blocks while the line is stalled.
-    fn unpaused(&self) {
+    /// Blocks while the line is stalled; whether it was.
+    fn unpaused(&self) -> bool {
+        let stalled = self.paused.load(Ordering::Relaxed);
         while self.paused.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(2));
         }
+        stalled
     }
 }
 
@@ -166,16 +171,16 @@ fn pump(mut src: TcpStream, mut dst: TcpStream, line: Arc<Line>) {
     });
     let mut next = Instant::now();
     while let Ok((arrival, chunk)) = rx.recv() {
-        line.unpaused();
+        // `next` may lie in the past: a sleep that overran on a busy PC is made up, the time of a stall is lost
+        if line.unpaused() {
+            next = Instant::now();
+        }
         let n = chunk.len();
         let release = arrival + line.delay;
-        let due = if line.rate > 0 {
-            let now = Instant::now();
-            if next < now {
-                next = now;
-            }
+        let rate = line.rate.load(Ordering::Relaxed);
+        let due = if rate > 0 {
             let start = next.max(release);
-            next = start + Duration::from_secs_f64(n as f64 / line.rate as f64);
+            next = start + Duration::from_secs_f64(n as f64 / rate as f64);
             start
         } else {
             release
@@ -184,7 +189,9 @@ fn pump(mut src: TcpStream, mut dst: TcpStream, line: Arc<Line>) {
         if due > now {
             thread::sleep(due - now);
         }
-        line.unpaused();
+        if line.unpaused() {
+            next = Instant::now();
+        }
         if dst.write_all(&chunk).is_err() {
             break;
         }
@@ -648,82 +655,89 @@ fn full_rate_at_400_ms_round_trip() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// After a 0.5 s stall of the line, the age is back to normal within 2 s.
+/// After a 0.5 s stall of a line with room, the age is back to normal within 2 s; after one of a 60 KB/s line it stays
+/// within the slow-line bound.
 #[test]
 fn age_recovers_within_two_seconds_after_a_stall() {
     let _lock = lock_fixed_ports();
     let dir = temp_dir("stall");
     let relay = common::relay("stall");
-    let line = Line::new(SLOW_RATE, SMALL_HOP);
+    let line = Line::new(ROOMY_RATE, SMALL_HOP);
     let proxy = Proxy::start(relay.https, line.clone());
+    let rtt = 4 * SMALL_HOP;
 
-    let frames: u32 = 270; // 9 s
+    let frames: u32 = 375; // 12.5 s
     let match_srv = Match::start(MATCH_SERVER, frames);
     let start_ms = match_srv.start_ms.clone();
     let pair = spawn_pair(&proxy, &dir, HOST_SERVER);
     let reader = thread::spawn(move || read_frames(GUEST_FORWARD, Duration::from_secs(25)));
 
-    // wait 4.5 s into the frames (the queue is at its steady age), stall the line 0.5 s, resume
-    let wait_until = |ms: u64| {
-        let end = Instant::now() + Duration::from_secs(10);
-        while start_ms.load(Ordering::Relaxed) == 0 || unix_ms() < ms {
-            assert!(Instant::now() < end, "frame start not seen in 10 s");
-            thread::sleep(Duration::from_millis(5));
-        }
-    };
-    wait_until(start_ms.load(Ordering::Relaxed).max(1));
+    let started = Instant::now();
+    while start_ms.load(Ordering::Relaxed) == 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "frame start not seen in 10 s"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
     let t0 = start_ms.load(Ordering::Relaxed);
-    wait_until(t0 + 5000);
-    let stall_ms = unix_ms();
-    line.paused.store(true, Ordering::Relaxed);
-    thread::sleep(Duration::from_millis(500));
-    let resumed_ms = unix_ms();
-    line.paused.store(false, Ordering::Relaxed);
+    let wait_until = |ms: u64| thread::sleep(Duration::from_millis(ms.saturating_sub(unix_ms())));
+    // stalls the line for 0.5 s; the Unix ms of the stall and of the resume
+    let stall = || {
+        let stall_ms = unix_ms();
+        line.paused.store(true, Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(500));
+        let resumed_ms = unix_ms();
+        line.paused.store(false, Ordering::Relaxed);
+        (stall_ms, resumed_ms)
+    };
+    wait_until(t0 + 2000);
+    let (stall_ms, resumed_ms) = stall();
+    wait_until(resumed_ms + 3000);
+    let slow_ms = unix_ms();
+    line.rate.store(SLOW_RATE, Ordering::Relaxed);
+    wait_until(slow_ms + 1500);
+    let (_, slow_resumed_ms) = stall();
 
     let (got, errors) = reader.join().unwrap();
     let skipped = match_srv.finish();
 
-    // normal: the median age in the 1.5 s before the stall; back to normal: within 2 s of the resume, the median
-    // age is again within that + 150 ms (the age swings by about one window per line rate)
-    let mut before = Vec::new();
-    let mut after = Vec::new();
-    let mut peak_after_resume = 0u64;
-    for g in &got {
-        let age = g.recv_ms.saturating_sub(g.sent_ms);
-        if g.recv_ms >= stall_ms.saturating_sub(1500) && g.recv_ms < stall_ms {
-            before.push(age);
-        }
-        if g.recv_ms >= resumed_ms {
-            peak_after_resume = peak_after_resume.max(age);
-        }
-        if g.recv_ms >= resumed_ms + 2000 {
-            after.push(age);
-        }
-    }
-    let median = |v: &mut Vec<u64>| {
+    // the median and worst age of the frames received from `from` until `to`
+    let ages = |from: u64, to: u64| {
+        let mut v: Vec<u64> = got
+            .iter()
+            .filter(|g| (from..to).contains(&g.recv_ms))
+            .map(|g| g.recv_ms.saturating_sub(g.sent_ms))
+            .collect();
         v.sort_unstable();
-        v[v.len() / 2]
+        assert!(!v.is_empty(), "no frames between {from} and {to}");
+        (v[v.len() / 2], v[v.len() - 1])
     };
-    assert!(
-        !before.is_empty() && !after.is_empty(),
-        "no frames around the stall"
-    );
-    let (normal, settled) = (median(&mut before), median(&mut after));
-    let limit = normal + 150;
+    let (normal, _) = ages(stall_ms - 1000, stall_ms);
+    let (_, peak) = ages(resumed_ms, slow_ms);
+    let (settled, _) = ages(resumed_ms + 2000, slow_ms);
+    let (slow_settled, slow_worst) = ages(slow_resumed_ms + 2000, u64::MAX);
+    let (limit, slow_limit) = (normal + 150, age_limit(rtt).as_millis() as u64);
     eprintln!(
-        "stall: {} frames received, skipped {}; median before {normal} ms, peak after resume \
-         {peak_after_resume} ms, median after 2 s {settled} ms (limit {limit} ms)",
+        "stall: {} frames received, skipped {}; 120 KB/s: median before {normal} ms, peak after resume {peak} ms, \
+         median after 2 s {settled} ms (limit {limit} ms); 60 KB/s: median after 2 s {slow_settled} ms \
+         (limit {slow_limit} ms), worst {slow_worst} ms",
         got.len(),
         skipped.len()
     );
     assert!(errors.is_empty(), "errors: {errors:?}");
     assert!(
-        peak_after_resume > normal + 200,
-        "the stall did not raise the age: peak {peak_after_resume} ms, normal {normal} ms"
+        peak > normal + 200,
+        "the stall did not raise the age: peak {peak} ms, normal {normal} ms"
     );
     assert!(
         settled <= limit,
-        "median age after 2 s {settled} ms, normal {normal} ms"
+        "120 KB/s: median age after 2 s {settled} ms, normal {normal} ms"
+    );
+    // only the bound: a full line has no spare rate to drain, and the stand-in's OS send buffer sets where it settles
+    assert!(
+        slow_settled <= slow_limit,
+        "60 KB/s: median age after 2 s {slow_settled} ms > {slow_limit} ms"
     );
 
     drop(pair);
