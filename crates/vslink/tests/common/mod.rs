@@ -7,14 +7,19 @@ use iroh_relay::server::{
 };
 use iroh_relay::{RelayConfig, RelayMap, RelayQuicConfig};
 use std::fs;
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 pub struct Relay {
+    #[allow(dead_code)]
     pub map: RelayMap,
+    #[allow(dead_code)]
     pub url: String,
     pub ca_pem: PathBuf,
+    /// The relay's own HTTPS listener address (what a proxy in front of it forwards to).
+    #[allow(dead_code)]
+    pub https: SocketAddr,
     _server: Server,
     _rt: tokio::runtime::Runtime,
 }
@@ -42,7 +47,8 @@ pub fn relay(name: &str) -> Relay {
     config.relay = Some(relay);
     config.quic = Some(QuicConfig::new((Ipv4Addr::LOCALHOST, 0)));
     let server = rt.block_on(Server::spawn(config)).unwrap();
-    let url = format!("https://{}", server.https_addr().unwrap());
+    let https = server.https_addr().unwrap();
+    let url = format!("https://{https}");
     let quic = server.quic_addr().map(|a| RelayQuicConfig::new(a.port()));
     let map: RelayMap = RelayConfig::new(url.parse().unwrap(), quic).into();
     let ca_pem =
@@ -52,9 +58,18 @@ pub fn relay(name: &str) -> Relay {
         map,
         url,
         ca_pem,
+        https,
         _server: server,
         _rt: rt,
     }
+}
+
+/// A [`RelayMap`] for a proxy at `front` that forwards TCP to the relay's [`Relay::https`] listener, with no QUIC
+/// address discovery: all tunnel traffic crosses the proxy.
+#[allow(dead_code)]
+pub fn relay_map_via(front: SocketAddr) -> RelayMap {
+    let url = format!("https://{front}").parse().unwrap();
+    RelayConfig::new(url, None).into()
 }
 
 /// A DER certificate as PEM (`-----BEGIN CERTIFICATE-----`).
