@@ -135,7 +135,12 @@ fn local(ip: IpAddr) -> bool {
 /// Asks every IPv4 network this PC is on (and this PC itself) for `edition`'s arcades on UDP `port`, and lists the
 /// answers that came within `wait`, one per address.
 pub fn find(port: u16, edition: u8, wait: Duration) -> io::Result<Vec<Found>> {
-    let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    find_from(Ipv4Addr::UNSPECIFIED, port, edition, wait)
+}
+
+/// [`find`] from a socket on `bind`: the tests ask from 127.0.0.1 (no Windows Firewall prompt).
+fn find_from(bind: Ipv4Addr, port: u16, edition: u8, wait: Duration) -> io::Result<Vec<Found>> {
+    let sock = UdpSocket::bind((bind, 0))?;
     sock.set_broadcast(true)?;
     let query = Packet::Query { edition }.bytes();
     // 255.255.255.255 leaves by one interface only on Windows: each network's own broadcast address too
@@ -267,7 +272,8 @@ mod tests {
         let port = probe.local_addr().unwrap().port();
         drop(probe);
         let _arcade = serve("127.0.0.1", port, E1718, 20030, "HOST-PC", log).unwrap();
-        let found = find(port, E1718, Duration::from_millis(500)).unwrap();
+        let from = Ipv4Addr::LOCALHOST;
+        let found = find_from(from, port, E1718, Duration::from_millis(500)).unwrap();
         assert_eq!(
             found,
             vec![Found {
@@ -277,7 +283,7 @@ mod tests {
             }]
         );
         assert!(
-            find(port, 1, Duration::from_millis(300))
+            find_from(from, port, 1, Duration::from_millis(300))
                 .unwrap()
                 .is_empty()
         );

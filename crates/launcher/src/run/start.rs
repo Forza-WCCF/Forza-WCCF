@@ -982,7 +982,7 @@ impl Run<'_> {
         let lan_only = self.edition == Edition::E1718 && self.mode == Mode::LanServer;
         // "shop_lan": settings key kept from before the arcade rename
         let lan = lan_only || self.edition == Edition::E1011 || self.kit.settings()["shop_lan"].as_bool() == Some(true);
-        if !lan {
+        if !lan || self.p.loopback {
             env.push(("WCCF_BIND".to_owned(), "127.0.0.1".to_owned()));
         }
         if self.edition == Edition::E1718 && !lan_only {
