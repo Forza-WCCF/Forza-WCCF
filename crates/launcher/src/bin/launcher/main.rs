@@ -274,8 +274,9 @@ fn with_cause(plain: &str, why_key: Option<&str>, cause: Option<&str>) -> String
     }
 }
 
-/// The longest cause the status line shows (about two lines); DETAILS has all of it.
-const CAUSE_MAX: usize = 150;
+/// The longest cause the status line shows (about four lines); DETAILS has all of it. The missing-DLL advice, whose last
+/// words say what to do, fits whole with five names.
+const CAUSE_MAX: usize = 300;
 
 /// A cause as one line of at most [`CAUSE_MAX`] characters: a raw error may span lines or carry long hashes.
 fn one_line(cause: &str) -> String {
@@ -2502,10 +2503,10 @@ mod tests {
         // a refusal is its own sentence: not "Could not start: Not started: ..."
         let busy = ui_text(text::lang(), "launcher.run_busy", &[]);
         assert_eq!(with_cause(plain, None, Some(&busy)), busy);
-        // a raw error (setup's hash mismatch) stays one short line in the footer
+        // a long raw error is cut
         let raw = format!(
             "sha256 mismatch for client_Release.exe:\n  expected {}\n  got {}",
-            "a".repeat(64),
+            "a".repeat(CAUSE_MAX),
             "b".repeat(64)
         );
         let said = with_cause(plain, None, Some(&raw));
@@ -2515,6 +2516,36 @@ mod tests {
             "{said}"
         );
         assert_eq!(one_line("  Port\r\n 8080 "), "Port 8080");
+    }
+
+    /// The missing-DLL advice of a failed start reaches the status line whole, in every language: what to do comes last.
+    #[test]
+    fn the_missing_dll_advice_is_not_cut() {
+        let _globals = text::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = text::lang();
+        let files = "cg.dll, cgD3D9.dll, HitMaker00.dll, kisoku.dll, PsyQrDcd.dll";
+        let mut cut = Vec::new();
+        for lang in Lang::ALL {
+            text::set(lang);
+            let what = ui_text(lang, "launcher.run_part_seat_window", &[("n", "1")]);
+            for key in [
+                "launcher.run_no_directx",
+                "launcher.run_no_game_dll",
+                "launcher.run_no_windows_dll",
+            ] {
+                let why = ui_text(lang, key, &[("what", &what), ("files", files)]);
+                let said = with_cause(
+                    "launcher.msg_start_failed",
+                    Some("launcher.msg_start_failed_why"),
+                    Some(&why),
+                );
+                if !said.ends_with(&why) || said.contains('…') {
+                    cut.push(said);
+                }
+            }
+        }
+        text::set(before);
+        assert!(cut.is_empty(), "{cut:#?}");
     }
 
     /// A setup failure's cause is in the player's language (#438), the path and Windows' error kept as they are.
