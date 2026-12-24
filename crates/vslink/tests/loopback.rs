@@ -208,6 +208,7 @@ fn game_ports_lock() -> std::fs::File {
 }
 
 fn run(name: &str, seats: (u8, u8), relay_only: bool) {
+    vslink::net::test_on_loopback();
     let _ports = game_ports_lock();
     let started = Instant::now();
     let dir = std::env::temp_dir().join(format!("vslink_loopback_{name}_{}", std::process::id()));
@@ -386,6 +387,7 @@ fn relay_forced() {
 /// probe never got an echo.
 #[test]
 fn a_full_gmsvr_still_answers_the_probe() {
+    vslink::net::test_on_loopback();
     let _ports = game_ports_lock();
     let dir = std::env::temp_dir().join(format!("vslink_loopback_full_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

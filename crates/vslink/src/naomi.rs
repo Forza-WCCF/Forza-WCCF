@@ -21,7 +21,7 @@ pub use crate::arcade::{id_text, own_id, parse_id};
 use crate::core::EndpointId;
 use crate::net::{
     FALLBACK_AFTER, dial_relays, fallback_for, home_or_fall_back, id_short, load_key,
-    public_relays, relay_addr, relay_from, relay_names, watch_path,
+    public_relays, relay_addr, relay_from, relay_names, udp_paths, watch_path,
 };
 use crate::pack::{Packer, Unpacker, size};
 use forza::service::{Handle, Log};
@@ -1015,10 +1015,10 @@ async fn start(cfg: NaomiConfig, lost: Arc<AtomicBool>) -> io::Result<Started> {
     if let Some(ca) = cfg.ca {
         b = b.ca_tls_config(ca);
     }
-    if cfg.relay_only {
-        b = b.clear_ip_transports();
-    }
-    let ep = b.bind().await.map_err(io::Error::other)?;
+    let ep = udp_paths(b, cfg.relay_only)
+        .bind()
+        .await
+        .map_err(io::Error::other)?;
     let mut usable = [false; MAX_GUESTS];
     let mut host_listeners = Vec::new();
     if matches!(role, Role::Host) {

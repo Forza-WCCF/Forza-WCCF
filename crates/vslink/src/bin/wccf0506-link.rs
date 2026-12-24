@@ -79,6 +79,9 @@ fn on_stop() {
 fn on_stop() {}
 
 fn main() -> ExitCode {
+    if std::env::var_os("VSLINK_TEST_LOOPBACK").is_some() {
+        vslink::net::test_on_loopback(); // tests only
+    }
     match run(&std::env::args().skip(1).collect::<Vec<_>>()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

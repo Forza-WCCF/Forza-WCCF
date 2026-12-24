@@ -9,7 +9,16 @@ use iroh_relay::{RelayConfig, RelayMap, RelayQuicConfig};
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Arc;
+
+/// The built `wccf0506-link`, its tunnel's UDP on 127.0.0.1 alone (no Windows Firewall prompt).
+#[allow(dead_code)]
+pub fn link() -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_wccf0506-link"));
+    c.env("VSLINK_TEST_LOOPBACK", "1");
+    c
+}
 
 pub struct Relay {
     #[allow(dead_code)]

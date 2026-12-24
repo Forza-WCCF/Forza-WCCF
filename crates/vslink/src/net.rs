@@ -8,7 +8,7 @@ use bytes::Bytes;
 use forza::online::gamesvr;
 use forza::online::vs::{HELLO_DMATH_DIFFERS, Reflect, hello_payload, reflect};
 use forza::service::{Handle, Log};
-use iroh::endpoint::{Connection, IdleTimeout, QuicTransportConfig, presets};
+use iroh::endpoint::{Builder, Connection, IdleTimeout, QuicTransportConfig, presets};
 use iroh::tls::CaTlsConfig;
 use iroh::{
     Endpoint, EndpointAddr, PublicKey, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr,
@@ -725,6 +725,32 @@ pub(crate) fn load_key(path: &Path) -> io::Result<SecretKey> {
     }
 }
 
+static LOOPBACK_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// Tests only: every endpoint this process starts from now on binds 127.0.0.1 alone, so that a test run raises no
+/// Windows Firewall prompt. Shipped code never calls it, but for `wccf0506-link` with `VSLINK_TEST_LOOPBACK` set.
+pub fn test_on_loopback() {
+    LOOPBACK_ONLY.store(true, Ordering::Relaxed);
+}
+
+/// `b` with its UDP on 127.0.0.1 alone, for the endpoints tests build themselves.
+pub fn loopback_udp(b: Builder) -> Builder {
+    b.clear_ip_transports()
+        .bind_addr((Ipv4Addr::LOCALHOST, 0))
+        .expect("one IPv4 address")
+}
+
+/// The UDP sockets of an endpoint: none with `relay_only`, else iroh's own (every interface, IPv4 and IPv6).
+pub(crate) fn udp_paths(b: Builder, relay_only: bool) -> Builder {
+    if relay_only {
+        b.clear_ip_transports()
+    } else if LOOPBACK_ONLY.load(Ordering::Relaxed) {
+        loopback_udp(b)
+    } else {
+        b
+    }
+}
+
 async fn start(cfg: Config) -> io::Result<Arc<Shared>> {
     if cfg.relay.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no relay URL"));
@@ -744,10 +770,10 @@ async fn start(cfg: Config) -> io::Result<Arc<Shared>> {
     if let Some(ca) = cfg.ca {
         b = b.ca_tls_config(ca);
     }
-    if cfg.relay_only {
-        b = b.clear_ip_transports();
-    }
-    let ep = b.bind().await.map_err(io::Error::other)?;
+    let ep = udp_paths(b, cfg.relay_only)
+        .bind()
+        .await
+        .map_err(io::Error::other)?;
     let reflect = Arc::new(UdpSocket::bind(cfg.reflect).await?);
     let sh = Arc::new(Shared {
         log: cfg.log,
@@ -893,12 +919,17 @@ mod tests {
     #[tokio::test]
     async fn an_unreachable_relay_falls_back() {
         let dead = RelayMap::from("http://127.0.0.1:1".parse::<RelayUrl>().unwrap());
-        let ep = Endpoint::builder(presets::Minimal)
+        let ep = loopback_udp(Endpoint::builder(presets::Minimal))
             .relay_mode(RelayMode::Custom(dead))
             .clear_address_lookup()
             .bind()
             .await
             .unwrap();
+        let bound = ep.bound_sockets();
+        assert!(
+            !bound.is_empty() && bound.iter().all(|a| a.ip().is_loopback()),
+            "{bound:?}"
+        );
         let lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let l = lines.clone();
         let log: Log = Arc::new(move |s| l.lock().unwrap().push(s.to_owned()));
