@@ -215,7 +215,7 @@ jobs:
           ls "$VS/VC/Tools/MSVC"
           ls "/c/Program Files (x86)/Windows Kits/10/Include"
       # `cargo xtask check` runs the tests with cargo-nextest when it is installed; the action checks the download's hash
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-nextest@0.9.148
       # rust-cache saves nothing over an exact key match, and its key changed only with Cargo.lock or a manifest: the
