@@ -23,8 +23,6 @@ use std::time::{Duration, Instant};
 use vslink::naomi::{self, NaomiConfig, Role};
 use vslink::room::{self, HostRoom};
 
-const BIN: &str = env!("CARGO_BIN_EXE_wccf0506-link");
-
 type Lines = Arc<Mutex<Vec<String>>>;
 
 /// Holds a dedicated loopback port so the tests that bind the fixed game ports (59101, 10703) run one at a time.
@@ -299,7 +297,7 @@ impl Drop for ChildProc {
 }
 
 fn join_command(setup: &Setup, game: &Path, key: &Path, selector: &[&str]) -> Command {
-    let mut command = Command::new(BIN);
+    let mut command = common::link();
     command
         .args(["join", "--game"])
         .arg(game)
@@ -344,7 +342,7 @@ fn a_stranger_with_the_host_id_is_refused_and_a_room_guest_gets_in() {
     fs::create_dir_all(&gdir).unwrap();
     let stranger_key = s.dir.join("stranger.key");
     let mut stranger = ChildProc::spawn({
-        let mut c = Command::new(BIN);
+        let mut c = common::link();
         c.args(["join", "--game"])
             .arg(&gdir)
             .args(["--host", &s.host_id_text, "--seat", "1", "--key"])
@@ -390,7 +388,7 @@ fn a_guest_is_refused_lobby_unreachable_when_the_desk_is_gone() {
     fs::create_dir_all(&gdir).unwrap();
     let key = s.dir.join("guest.key");
     let mut guest = ChildProc::spawn({
-        let mut c = Command::new(BIN);
+        let mut c = common::link();
         c.args(["join", "--game"])
             .arg(&gdir)
             .args(["--host", &s.host_id_text, "--seat", "1", "--key"])
@@ -479,7 +477,7 @@ fn join_binary_reports_room_full_and_room_closed() {
     };
     // stdin stays open: closing it asks for a stop
     let join_error = |code: &str| {
-        let mut command = Command::new(BIN);
+        let mut command = common::link();
         command
             .args(["join", "--game"])
             .arg(&game)
@@ -535,7 +533,7 @@ fn a_dead_host_is_lost_only_after_the_limit() {
     let key = dir.join("host.key");
     let host = naomi::own_id(&key).unwrap();
     let start_host = || {
-        let mut command = Command::new(BIN);
+        let mut command = common::link();
         command
             .args(["host", "--key"])
             .arg(&key)

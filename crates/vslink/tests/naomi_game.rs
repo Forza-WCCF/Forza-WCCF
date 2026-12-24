@@ -35,7 +35,6 @@ const FAKE_ENV: &str = "WCCF_FAKE_SERVER";
 const CHILD_ENV: &str = "WCCF_FAKE_CHILD";
 const NO_CHILD_ENV: &str = "WCCF_FAKE_NO_CHILD";
 const CLOSE_PORT: &[u8] = b"close-port";
-const BIN: &str = env!("CARGO_BIN_EXE_wccf0506-link");
 
 /// Holds a dedicated loopback port so the tests that use the fixed control ports (59101, 59102) run one at a time
 /// across test binaries, as the tunnel tests do.
@@ -68,8 +67,7 @@ fn start() {
     if std::env::var_os(FAKE_ENV).is_none() {
         return;
     }
-    let listener =
-        TcpListener::bind((Ipv4Addr::UNSPECIFIED, 59101)).expect("fake server bind 59101");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 59101)).expect("fake server bind 59101");
     // The fake server echoes bytes on 59101: a round trip through the tunnel reaches it from the guest's seat.
     // [`CLOSE_PORT`] ends the listener alone, as when control.exe crashes and wccfd.exe stays.
     static CLOSED: AtomicBool = AtomicBool::new(false);
@@ -120,8 +118,7 @@ fn child() {
     if std::env::var_os(CHILD_ENV).is_none() {
         return;
     }
-    let _listener =
-        TcpListener::bind((Ipv4Addr::UNSPECIFIED, 59102)).expect("fake child bind 59102");
+    let _listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 59102)).expect("fake child bind 59102");
     loop {
         thread::sleep(Duration::from_secs(3600));
     }
@@ -417,7 +414,7 @@ impl HostProc {
     }
 
     fn spawn_args(game: &Path, key: &Path, lobby: SocketAddr, players: u8, extra: &[&str]) -> Self {
-        let mut command = Command::new(BIN);
+        let mut command = common::link();
         command
             .args(["host", "--game"])
             .arg(game)
@@ -430,6 +427,10 @@ impl HostProc {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if !extra.contains(&"--relay-url") {
+            // no guest here needs a relay: one that never answers, not the public one (its DNS lookup opens UDP sockets)
+            command.args(["--relay-url", "http://127.0.0.1:1"]);
+        }
         let mut child = command.spawn().expect("spawn wccf0506-link host");
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().unwrap();
@@ -711,7 +712,7 @@ fn refuses_running_program_or_missing_files() {
     let dir = temp_game("refuse");
     let key = dir.join("online").join("host.key");
 
-    let out = Command::new(BIN)
+    let out = common::link()
         .args(["host", "--game"])
         .arg(&dir)
         .args(["--players", "2", "--key"])
@@ -723,7 +724,7 @@ fn refuses_running_program_or_missing_files() {
 
     let host_id = vslink::naomi::id_text(&vslink::naomi::own_id(&key).unwrap());
     let missing = dir.join("no-such-game");
-    let out = Command::new(BIN)
+    let out = common::link()
         .args(["join", "--game"])
         .arg(&missing)
         .args(["--host", &host_id, "--seat", "1", "--key"])
@@ -749,7 +750,7 @@ fn refuses_running_program_or_missing_files() {
         Duration::from_secs(15),
         || listening(59101),
     );
-    let out = Command::new(BIN)
+    let out = common::link()
         .args(["host", "--game"])
         .arg(&dir)
         .args(["--players", "2", "--key"])
@@ -804,7 +805,7 @@ fn rooms_host_two_guests_by_id_and_code_round_trip_and_stop() {
     assert_eq!(room_code.len(), 8, "{ready}");
 
     // rooms counts the host in both numbers: 1 of 3 (the desk itself says 0 of 2 guest seats)
-    let out = Command::new(BIN)
+    let out = common::link()
         .args(["rooms", "--lobby"])
         .arg(addr.to_string())
         .output()
@@ -867,7 +868,7 @@ fn rooms_host_two_guests_by_id_and_code_round_trip_and_stop() {
         Duration::from_secs(10),
         || !listening(59101) && !listening(59102),
     );
-    let out = Command::new(BIN)
+    let out = common::link()
         .args(["rooms", "--lobby"])
         .arg(addr.to_string())
         .output()
@@ -940,7 +941,7 @@ fn desk_restart_keeps_guests_and_makes_a_new_room() {
     assert_ne!(old_code, new_code);
     echo_round_trip(Ipv4Addr::new(127, 0, 0, 2), b"after");
 
-    let out = Command::new(BIN)
+    let out = common::link()
         .args(["rooms", "--lobby"])
         .arg(proxy_addr.to_string())
         .output()
@@ -980,7 +981,7 @@ fn desk_restart_keeps_guests_and_makes_a_new_room() {
         Duration::from_secs(10),
         || !listening(59101) && !listening(59102),
     );
-    let out = Command::new(BIN)
+    let out = common::link()
         .args(["rooms", "--lobby"])
         .arg(proxy_addr.to_string())
         .output()
@@ -1059,7 +1060,7 @@ fn host_rooms_are_private_by_default_and_public_only_with_the_flag() {
         let room_id = ready["room"].as_str().expect("room id").to_owned();
         let code = ready["code"].as_str().expect("room code").to_owned();
 
-        let out = Command::new(BIN)
+        let out = common::link()
             .args(["rooms", "--lobby"])
             .arg(addr.to_string())
             .output()
@@ -1101,7 +1102,7 @@ fn refuses_an_edited_server_file_before_starting() {
     write_fake_game(&dir);
     fs::write(dir.join("wccf").join("control.exe"), b"control EDITED!").unwrap();
     let key = dir.join("online").join("host.key");
-    let out = Command::new(BIN)
+    let out = common::link()
         .args(["host", "--game"])
         .arg(&dir)
         .args(["--players", "2", "--key"])
@@ -1366,7 +1367,7 @@ fn stub_desk(answer: &'static [u8]) -> (SocketAddr, Arc<Mutex<Vec<Instant>>>) {
 fn desk_errors_have_their_own_codes() {
     let _lock = lock_fixed_ports();
     let rooms = |addr: SocketAddr| {
-        let out = Command::new(BIN)
+        let out = common::link()
             .args(["rooms", "--lobby", &addr.to_string()])
             .output()
             .unwrap();

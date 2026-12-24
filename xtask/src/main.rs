@@ -851,6 +851,38 @@ fn no_nul(root: &Path, failed: &mut Vec<String>) -> Result<()> {
     Ok(())
 }
 
+/// No test listens on, or receives UDP on, every interface: a test program's new path makes Windows Firewall ask on
+/// each run. Each place that starts a test relay, whose tunnels would do so, calls `vslink::net::test_on_loopback`.
+fn tests_on_loopback(root: &Path, failed: &mut Vec<String>) -> Result<()> {
+    let sh = Shell::new()?;
+    sh.change_dir(root);
+    let files = cmd!(sh, "git ls-files -- crates/*/tests/*.rs").read()?;
+    let mut bad = vec![];
+    for f in files.lines() {
+        let s = fs::read_to_string(root.join(f))?;
+        bad.extend(wildcard_binds(&s).map(|n| format!("{f}:{n}")));
+        let count = |what| s.matches(what).count();
+        if count("run_relay_server(") > count("test_on_loopback()") {
+            bad.push(format!("{f}: a test relay without its test_on_loopback()"));
+        }
+    }
+    for b in &bad {
+        println!("test on every interface: {b}");
+    }
+    if !bad.is_empty() {
+        failed.push(format!("tests off loopback ({} places)", bad.len()));
+    }
+    Ok(())
+}
+
+/// The lines of `source` (from 1) that bind a std or tokio socket on every interface.
+fn wildcard_binds(source: &str) -> impl Iterator<Item = usize> {
+    source.lines().enumerate().filter_map(|(n, l)| {
+        let wild = ["UNSPECIFIED", "\"0.0.0.0:", "\"[::]:"];
+        (l.contains("::bind(") && wild.iter().any(|w| l.contains(w))).then_some(n + 1)
+    })
+}
+
 // ---- the installer ----
 mod installer;
 use self::installer::{

@@ -95,7 +95,7 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 /// Holds the fixed-port lock until every listener the tunnel bound has closed: dropping a [`naomi::NaomiLink`] stops
-/// its thread asynchronously, and the next fixed-port test binds 0.0.0.0:59101 at once.
+/// its thread asynchronously, and the next fixed-port test binds 59101 at once.
 fn wait_tunnel_ports_free() {
     let start = Instant::now();
     let ports: Vec<SocketAddr> = naomi::FORWARD_PORTS

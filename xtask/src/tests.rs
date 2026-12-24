@@ -1024,3 +1024,10 @@ fn the_allow_list_is_masked_and_clean() {
         );
     }
 }
+
+#[test]
+fn a_test_socket_on_every_interface_is_found() {
+    let source = "TcpListener::bind((Ipv4Addr::UNSPECIFIED, 1))\nUdpSocket::bind(\"0.0.0.0:0\")\n\
+                  UdpSocket::bind(\"127.0.0.1:0\")\n// 0.0.0.0:10703 is Flycast's\nTcpListener::bind(\"[::]:0\")\n";
+    assert_eq!(wildcard_binds(source).collect::<Vec<_>>(), [1, 2, 5]);
+}

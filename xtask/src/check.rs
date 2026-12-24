@@ -5,6 +5,7 @@ use super::{
     TARGET, build_all, ci_1011_reason, ci_builds_1011, ensure, fs, hook_feature, hooks, in_ci,
     installer_checks, installer_exe, installer_work, kit_stale, no_kit_word, no_nul, no_python,
     no_script_host, profile, remap_config, run_ok, rust, scrub, shipped_docs_no_kit, stage,
+    tests_on_loopback,
 };
 
 /// What `check` collects: the failed checks' names.
@@ -835,6 +836,7 @@ pub(crate) fn check_text(root: &Path) -> Result<()> {
     scrub(root, &mut failed)?;
     no_script_host(root, &mut failed)?;
     no_nul(root, &mut failed)?;
+    tests_on_loopback(root, &mut failed)?;
     let src = root.join("crates/installer");
     if let Err(e) = no_kit_word(&[src.join("README.md"), src.join("CHANGELOG.md")]) {
         eprintln!("installer docs say kit: {e:#}");
@@ -864,7 +866,10 @@ pub(crate) fn panel_selftests(ck: &mut Checks) -> Result<()> {
     )?;
     let mut relay = Command::new(kit.join("programs/forza-server.exe"));
     // port 0: two checks on this PC (two worktrees) never share a relay; the panel gets the port it bound
-    relay.args(["relay", "30"]).env("WCCF_RELAY_PORT", "0");
+    relay
+        .args(["relay", "30"])
+        .env("WCCF_BIND", "127.0.0.1")
+        .env("WCCF_RELAY_PORT", "0");
     let mut relay: Child = relay.stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
     // waits for its "listening on UDP <port>" line (a fixed second lost the race under load, 2026-10-13); the rest of its
     // output is drained, so its prints never block or break

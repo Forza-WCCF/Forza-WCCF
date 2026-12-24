@@ -74,6 +74,7 @@ fn free_udp() -> u16 {
 
 #[test]
 fn host_arcade_then_a_guest_joins_by_code_through_the_tunnel() {
+    vslink::net::test_on_loopback();
     let d = desk();
     let server = d.addr().to_string();
     let addr: SocketAddr = d.addr();

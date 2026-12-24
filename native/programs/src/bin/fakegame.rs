@@ -329,6 +329,9 @@ const fn xrgb(r: u32, g: u32, b: u32) -> u32 {
 }
 
 pub fn main() -> ExitCode {
+    // the panel's ping socket on 127.0.0.1: tests copy this program to a new path each run, each a Windows Firewall prompt
+    // SAFETY: first thing in the program, before the window that lets the panel load and any thread of ours
+    unsafe { std::env::set_var("WCCFPANEL_LOOPBACK", "1") };
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         println!(

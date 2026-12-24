@@ -25,7 +25,7 @@
 use crate::core::EndpointId;
 use crate::net::{
     FALLBACK_AFTER, dial_relays, fallback_for, home_or_fall_back, id_short, load_key,
-    public_relays, relay_addr, relay_from, relay_names, watch_path,
+    public_relays, relay_addr, relay_from, relay_names, udp_paths, watch_path,
 };
 use crate::pack::{Packer, Unpacker, size};
 use bytes::Bytes;
@@ -1165,10 +1165,10 @@ async fn start(cfg: ArcadeConfig) -> io::Result<(Arc<Sh>, Option<Joined>)> {
     if let Some(ca) = cfg.ca {
         b = b.ca_tls_config(ca);
     }
-    if cfg.relay_only {
-        b = b.clear_ip_transports();
-    }
-    let ep = b.bind().await.map_err(io::Error::other)?;
+    let ep = udp_paths(b, cfg.relay_only)
+        .bind()
+        .await
+        .map_err(io::Error::other)?;
     let sh = Arc::new(Sh {
         log: cfg.log,
         ep,
@@ -1564,7 +1564,7 @@ mod tests {
     #[tokio::test]
     async fn real_closes_are_told_apart() {
         let ep = || {
-            Endpoint::builder(presets::Minimal)
+            crate::net::loopback_udp(Endpoint::builder(presets::Minimal))
                 .alpns(vec![ARCADE_ALPN.to_vec()])
                 .relay_mode(RelayMode::Disabled)
                 .bind()

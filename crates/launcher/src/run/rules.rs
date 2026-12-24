@@ -185,8 +185,13 @@ pub fn own_store(ip: &str, tunnelled: bool) -> bool {
 
 /// `ip` is this PC: a loopback address, or one a socket here can bind (one of this PC's own addresses).
 pub fn is_this_pc(ip: &str) -> bool {
+    is_own(ip, |a| std::net::UdpSocket::bind((a, 0)).is_ok())
+}
+
+/// [`is_this_pc`], with what says whether a socket here can bind an address.
+fn is_own(ip: &str, binds: impl Fn(std::net::IpAddr) -> bool) -> bool {
     ip.parse::<std::net::IpAddr>()
-        .is_ok_and(|a| !a.is_unspecified() && (a.is_loopback() || std::net::UdpSocket::bind((a, 0)).is_ok()))
+        .is_ok_and(|a| !a.is_unspecified() && (a.is_loopback() || binds(a)))
 }
 
 /// The seat to play with when the server's seat desk cannot be reached: only 2010-11 servers may run without one
@@ -798,18 +803,12 @@ mod tests {
         // TEST-NET-1 and a broadcast: never an address of this PC
         assert!(!is_this_pc("192.0.2.1") && !is_this_pc("255.255.255.255"));
         assert!(!is_this_pc("not an address") && !is_this_pc(""));
+        // no real bind of a network address here: it can raise a Windows Firewall prompt
         assert!(
-            !is_this_pc("0.0.0.0") && !is_this_pc("::"),
+            !is_own("0.0.0.0", |_| true) && !is_own("::", |_| true),
             "bindable, but no address to join"
         );
-        let own = std::net::UdpSocket::bind("0.0.0.0:0")
-            .and_then(|s| s.connect("192.0.2.1:9").map(|()| s))
-            .and_then(|s| s.local_addr());
-        if let Ok(a) = own
-            && !a.ip().is_unspecified()
-        {
-            assert!(is_this_pc(&a.ip().to_string()), "the PC's own address {a}");
-        }
+        assert!(is_own("192.168.1.5", |_| true) && !is_own("192.168.1.5", |_| false));
         let guest = Mode::Remote("192.0.2.1".into(), None);
         assert!(aime_hashed(&guest, is_this_pc("192.0.2.1")));
         // a guest through the tunnel joins 127.0.0.1, and is still a guest

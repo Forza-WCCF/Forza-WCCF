@@ -309,6 +309,8 @@ pub struct Params {
     pub setup_1718: fn(&Path, &Path) -> Result<(), Text>,
     /// 2017-18: where a game folder whose path is not plain ASCII gets its ASCII junction (`alias`).
     pub run_links: PathBuf,
+    /// The desk and the relay on 127.0.0.1 in every mode: on only in tests (no Windows Firewall prompt).
+    pub loopback: bool,
 }
 
 impl Params {
@@ -335,6 +337,7 @@ impl Params {
             hook_imports: true,
             setup_1718: crate::setup::setup_1718,
             run_links: crate::alias::base(),
+            loopback: false,
             shared: io_board::Shared::new(),
             extra_watch: Mutex::default(),
         }
