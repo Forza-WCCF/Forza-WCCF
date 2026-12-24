@@ -167,6 +167,55 @@ fn play_is_grey_before_setup_with_its_reason_under_it() {
     }
 }
 
+/// A failed start's longest advice (five missing DLLs) sits whole under PLAY on the PLAY tab, inside the window at the
+/// Launcher's smallest height, and PLAY stays under the tab row, in every language.
+#[test]
+fn the_missing_dll_advice_fits_under_play() {
+    use egui::accesskit::Role;
+    let size = launcher::window_size(Some(700.0));
+    let files = "cg.dll, cgD3D9.dll, HitMaker00.dll, kisoku.dll, PsyQrDcd.dll";
+    for lang in Lang::ALL {
+        let what = forza_ui::text(lang, "launcher.run_part_seat_window", &[("n", "1")]);
+        for key in [
+            "launcher.run_no_directx",
+            "launcher.run_no_game_dll",
+            "launcher.run_no_windows_dll",
+        ] {
+            let why = forza_ui::text(lang, key, &[("what", &what), ("files", files)]);
+            let said = forza_ui::text(lang, "launcher.msg_start_failed_why", &[("why", &why)]);
+            for ed in [Edition::E1011, Edition::E1718] {
+                let mut st = launcher::LauncherState::sample(ed, lang, launcher::Scenario::Ready);
+                st.status = Some((widgets::Tone::Refused, said.clone()));
+                let mut h = harness(size, 1.0, ed, |ui| {
+                    launcher::show(ui, &mut st);
+                });
+                h.run_steps(4);
+                let tag = format!("{lang:?} {ed:?} {key}");
+                let play = forza_ui::text(lang, "launcher.play", &[]);
+                let play = h.get_by_role_and_label(Role::Button, &play).rect();
+                let tab = forza_ui::text(lang, "launcher.setup", &[]);
+                let tab = h.get_by_role_and_label(Role::RadioButton, &tab).rect();
+                let line = h.get_by_label(&said).rect();
+                let [left, right, top, bottom] = widgets::STATUS_LINE_MARGIN.map(f32::from);
+                assert!(
+                    play.height() >= 64.0 && play.top() > tab.bottom(),
+                    "{tag}: PLAY {play:?} under the tabs {tab:?}"
+                );
+                assert!(
+                    line.top() - top >= play.bottom(),
+                    "{tag}: {line:?} overlaps PLAY {play:?}"
+                );
+                assert!(
+                    line.left() - left >= 0.0
+                        && line.right() + right <= size.x
+                        && line.bottom() + bottom <= size.y,
+                    "{tag}: {line:?} outside the {size:?} window"
+                );
+            }
+        }
+    }
+}
+
 /// The cup rows fit the Launcher (its width is fixed; 700 tall is its smallest) in every language, on the PLAY tab and
 /// in the host dialog: the four segments and the stepper inside the window, each segment's label no wider than its
 /// segment at the 70 % `fit` floor.
