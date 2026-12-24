@@ -2548,6 +2548,36 @@ mod tests {
         assert!(cut.is_empty(), "{cut:#?}");
     }
 
+    /// The wrong game's refusal carries two hashes: what to do comes before them, inside the status line's limit.
+    #[test]
+    fn a_long_setup_cause_keeps_what_to_do() {
+        let args = [
+            ("path", r"D:\Games\Forza-WCCF\2017-2018\original\client_Release.exe"),
+            ("edition", "2017-18"),
+            ("exe", "client_Release.exe"),
+            ("got", &"a".repeat(64)),
+            ("pinned", &"b".repeat(64)),
+        ];
+        for (lang, folder, set_up) in [
+            (Lang::En, "Choose the decrypted 2017-18 game folder.", "Press SET UP"),
+            (
+                Lang::It,
+                "Scegli la cartella di gioco 2017-18 decifrata.",
+                "Premi CONFIGURA",
+            ),
+            (
+                Lang::Ja,
+                "復号済みの 2017-18 ゲームフォルダーを選んでください。",
+                "「設定する」を押して",
+            ),
+        ] {
+            let why = ui_text(lang, "setup.err_not_original", &args);
+            assert!(one_line(&why).contains(folder), "{}", one_line(&why));
+            let again = one_line(&ui_text(lang, "launcher.run_setup_again_failed", &[("why", &why)]));
+            assert!(again.contains(set_up), "{again}");
+        }
+    }
+
     /// A setup failure's cause is in the player's language (#438), the path and Windows' error kept as they are.
     #[test]
     fn a_setup_failure_is_said_in_italian() {

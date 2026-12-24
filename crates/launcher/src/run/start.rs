@@ -54,7 +54,7 @@ pub fn start<'a>(kit: &'a Kit, p: &'a Params, mode: Mode, debug: bool, ui: &'a d
     if again.is_some()
         && let Err(why) = check()
     {
-        tell(ui, "", &Text::key("launcher.run_not_guarded").arg("why", why));
+        tell(ui, "", &Text::key("launcher.run_not_guarded").part("why", why));
         return Err(NOT_GUARDED);
     }
     let early = [setup_done, t0.elapsed()];
@@ -326,14 +326,13 @@ impl Run<'_> {
     /// hand fails that - set up once, as Setup does, then check again: still not guarded, nothing starts.
     fn ensure_hook(&self) -> Result<(), Failed> {
         let p = self.p;
-        let guarded = || -> Result<(), String> {
+        let guarded = || -> Result<(), Text> {
             let ours = fs::read(self.kit.programs().join("wccfk.dll")).ok();
             for dir in [&self.game, &self.seat] {
                 if ours.is_none() || fs::read(dir.join("wccfk.dll")).ok() != ours {
-                    return Err(format!(
-                        "{} is not the Forza-WCCF hook",
-                        dir.join("wccfk.dll").display()
-                    ));
+                    return Err(Text::key("setup.stale_file")
+                        .arg("path", dir.join("wccfk.dll").display())
+                        .arg("name", "wccfk.dll"));
                 }
             }
             if !p.hook_imports {
@@ -358,7 +357,7 @@ impl Run<'_> {
             return Err(Failed::quiet());
         }
         guarded().map_err(|why| {
-            self.tell("", &Text::key("launcher.run_not_guarded").arg("why", why));
+            self.tell("", &Text::key("launcher.run_not_guarded").part("why", why));
             Failed::quiet()
         })
     }

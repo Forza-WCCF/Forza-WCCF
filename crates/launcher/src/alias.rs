@@ -375,7 +375,7 @@ mod tests {
         check(&link).unwrap();
         fs::write(&exe, b"not the guarded copy").unwrap();
         for dir in [&real, &link] {
-            assert!(check(dir).unwrap_err().contains("is not the file Setup made"));
+            assert!(check(dir).unwrap_err().en().contains("is not the file Setup made"));
         }
     }
 

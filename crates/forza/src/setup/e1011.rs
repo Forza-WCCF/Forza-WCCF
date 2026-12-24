@@ -20,8 +20,9 @@ use std::io;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
 use super::{
-    Error, Patch, Result, apply, imports, junction_target, load_settings, logowin_backup, make_dir,
-    merge_settings, note_directx, read, rename_import, replace, save_settings, sha,
+    At, Error, Patch, Result, apply, imports, junction_target, load_settings, logowin_backup,
+    make_dir, merge_settings, no_link_made, not_ours, not_whole, note_directx, read, rename_import,
+    replace, save_settings, sha,
 };
 use crate::{Edition, Line};
 
@@ -350,7 +351,7 @@ fn names(dir: &Path) -> Result<Vec<String>> {
             r.map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
                 .collect::<io::Result<Vec<_>>>()
         })
-        .map_err(|e| Error::raw(format!("{}: {e}", dir.display())))?;
+        .at(dir)?;
     v.sort();
     Ok(v)
 }
@@ -401,13 +402,9 @@ fn english_copy(kit: &Path, rel: &str) -> Option<String> {
 /// The original client exe with the 15 changes, checked before and after.
 fn patched_client(kit: &Path, game: &Path) -> Result<Vec<u8>> {
     let data = normalized(read(&original_client(kit, game)?)?);
-    let d = apply(&data, &PATCHES).map_err(|e| {
-        Error::raw(format!(
-            "client_Release.exe is not the original Rev D bytes: {e}"
-        ))
-    })?;
+    let d = apply(&data, &PATCHES).map_err(|e| e.in_program(CLIENT))?;
     if sha(&d) != PATCHED_CLIENT {
-        return Err(Error::raw(
+        return Err(Error::program(
             "the patched exe does not come out as the tested one - not written",
         ));
     }
@@ -420,12 +417,7 @@ fn rename_hook_import(path: &Path, what: &Line, say: &Say) -> Result<()> {
     if imports(&data, HOOK_DLL) {
         return Ok(());
     }
-    let g = rename_import(&data, SYS_DLL, HOOK_DLL).map_err(|e| {
-        Error::raw(format!(
-            "{}: could not point it at Forza-WCCF's hook ({e})",
-            path.display()
-        ))
-    })?;
+    let g = rename_import(&data, SYS_DLL, HOOK_DLL).map_err(|e| e.in_program(path.display()))?;
     replace(path, &g)?;
     say.ok(Line::key("setup.uses_hook").part("what", what.clone()));
     Ok(())
@@ -439,10 +431,7 @@ fn copy_if_different(src: &Path, dst: &Path, what: &Line, say: &Say) -> Result<(
     }
     replace(dst, &data)?;
     if read(dst)? != data {
-        return Err(Error::raw(format!(
-            "{}: the copy does not match",
-            dst.display()
-        )));
+        return Err(not_whole(dst));
     }
     say.ok(Line::key("setup.put_in_place").part("what", what.clone()));
     Ok(())
@@ -466,8 +455,7 @@ fn write_text(path: &Path, text: &str, what: &Line, say: &Say) -> Result<()> {
                 "{}.before-kit",
                 path.file_name().unwrap_or_default().to_string_lossy()
             );
-            fs::copy(path, path.with_file_name(&name))
-                .map_err(|e| Error::raw(format!("{}: {e}", path.display())))?;
+            fs::copy(path, path.with_file_name(&name)).at(path)?;
             say.note(
                 Line::key("setup.old_kept")
                     .part("what", what.clone())
@@ -498,14 +486,19 @@ fn junction(link: &Path, target: &Path) -> Result<()> {
     let made = junction::create(target, link);
     #[cfg(not(windows))]
     let made: io::Result<()> = Err(io::Error::other("folder links need Windows"));
-    if made.is_err() || !links_to(link, target) {
-        return Err(Error::raw(format!(
-            "could not link {} to {} (is the drive NTFS?)",
-            link.display(),
-            target.display()
-        )));
+    made.map_err(|e| not_linked(link, &e))?;
+    if !links_to(link, target) {
+        return Err(no_link_made(link));
     }
     Ok(())
+}
+
+fn not_linked(link: &Path, e: &io::Error) -> Error {
+    Error(
+        Line::key("setup.err_link_ntfs")
+            .arg("path", link.display())
+            .arg("error", e),
+    )
 }
 
 /// Checks the game folder holds the untouched Rev D client and that Windows has what the game needs.
@@ -516,16 +509,12 @@ fn check_game(kit: &Path, game: &Path, say: &Say) -> Result<()> {
         say.ok(Line::key("setup.check_english_backup"));
     }
     if h == PATCHED_CLIENT {
-        return Err(Error::raw(
-            "the game folder's client_Release.exe is already PATCHED - setup needs the unchanged exe there (only \
-             seat1\\ gets the patched copy). Put your own unchanged client_Release.exe back first.",
-        ));
+        return Err(Error(Line::key("setup.err_already_patched")));
     }
     if h != ORIGINAL_CLIENT {
-        return Err(Error::raw(format!(
-            "the game folder's client_Release.exe is not Rev D (SHA-256 {}...) - Forza-WCCF 2010-11 is for Rev D only",
-            h[..16].to_uppercase()
-        )));
+        return Err(Error(
+            Line::key("setup.err_not_rev_d").arg("got", h[..16].to_uppercase()),
+        ));
     }
     say.ok(Line::key("setup.client_rev_d"));
     for (n, want) in ORIGINAL_OTHERS {
@@ -537,10 +526,9 @@ fn check_game(kit: &Path, game: &Path, say: &Say) -> Result<()> {
         .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
         .join("SysWOW64");
     if !wow.join("winmm.dll").is_file() {
-        return Err(Error::raw(format!(
-            "no {} - this needs 64-bit Windows 10 or 11",
-            wow.join("winmm.dll").display()
-        )));
+        return Err(Error(
+            Line::key("setup.err_no_winmm").arg("path", wow.join("winmm.dll").display()),
+        ));
     }
     note_directx(&wow, say.0);
     for (p, what) in [
@@ -607,10 +595,7 @@ fn setup_seat(kit: &Path, game: &Path, say: &Say) -> Result<()> {
     let seat = rt(game).join("seat1");
     say.line(Line::key("setup.in_folder").arg("folder", seat.display()));
     if seat.is_dir() && !seat.join(MARKER).is_file() {
-        return Err(Error::raw(format!(
-            "there is already a folder {} that Forza-WCCF did not make - move it away first",
-            seat.display()
-        )));
+        return Err(not_ours(&seat));
     }
     make_dir(&seat.join("local"))?;
     fs::write(
@@ -625,10 +610,7 @@ fn setup_seat(kit: &Path, game: &Path, say: &Say) -> Result<()> {
         }
         if exists(&link) {
             if junction_target(&link).is_none() {
-                return Err(Error::raw(format!(
-                    "{} is in the way (not a link)",
-                    link.display()
-                )));
+                return Err(not_ours(&link));
             }
             fs::remove_dir(&link)?; // an old link only
         }
@@ -651,11 +633,7 @@ fn setup_seat(kit: &Path, game: &Path, say: &Say) -> Result<()> {
         if dst.exists() {
             fs::remove_file(&dst)?;
         }
-        fs::hard_link(&src, &dst).map_err(|e| {
-            Error::raw(format!(
-                "could not link {n} ({e}) - the game must be on an NTFS drive"
-            ))
-        })?;
+        fs::hard_link(&src, &dst).map_err(|e| not_linked(&dst, &e))?;
         new += 1;
     }
     say.ok(Line::key("setup.file_links")
@@ -671,7 +649,7 @@ fn setup_seat(kit: &Path, game: &Path, say: &Say) -> Result<()> {
     } else {
         replace(&exe, &patched_client(kit, game)?)?;
         if sha(&read(&exe)?) != PATCHED_CLIENT {
-            return Err(Error::raw("seat 1's exe did not write correctly"));
+            return Err(not_whole(&exe));
         }
         say.ok(Line::key("setup.seat_client_made"));
     }
@@ -798,9 +776,7 @@ fn setup_cards(kit: &Path, game: &Path, force: bool, say: &Say) -> Result<()> {
     }
     (say.0)("  ", &Line::key("setup.making_cards"));
     if catalogue::run(Edition::E1011, game, &cache, catalogue::Output::All, say.0) != 0 {
-        return Err(Error::raw(
-            "the card catalogue could not be made (see above)",
-        ));
+        return Err(Error(Line::key("setup.err_catalogue")));
     }
     say.ok(Line::key("setup.cards_made"));
     Ok(())
@@ -836,17 +812,14 @@ fn holds_link(dir: &Path) -> io::Result<bool> {
 pub fn undo(kit: &Path, game: &Path, say: crate::Say) -> Result<()> {
     let say = &Say(say);
     if english_backup(kit).join("manifest.json").is_file() {
-        return Err(Error::raw(
-            "The game text is not the original. Press UNDO SETUP in Launcher.exe: it puts the original text back first",
-        ));
+        return Err(Error(Line::key("setup.err_undo_text")));
     }
     let seat = rt(game).join("seat1");
     if seat.is_dir() {
         if !seat.join(MARKER).is_file() {
-            return Err(Error::raw(format!(
-                "{} was not made by Forza-WCCF - left alone",
-                seat.display()
-            )));
+            return Err(Error(
+                Line::key("setup.err_undo_seat").arg("path", seat.display()),
+            ));
         }
         let keep = kit.join("data").join("save").join("seat1_backup");
         for n in names(&seat)? {
@@ -867,10 +840,9 @@ pub fn undo(kit: &Path, game: &Path, say: crate::Say) -> Result<()> {
             let p = seat.join(&n);
             if p.is_dir() {
                 if holds_link(&p)? {
-                    return Err(Error::raw(format!(
-                        "unexpected link inside {} - stopped",
-                        p.display()
-                    )));
+                    return Err(Error(
+                        Line::key("setup.err_undo_link").arg("path", p.display()),
+                    ));
                 }
                 fs::remove_dir_all(&p)?;
             } else {
