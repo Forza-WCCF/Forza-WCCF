@@ -16,6 +16,7 @@ Forza-WCCF 2017-18
   - Windows 10 または 11（64 ビット）
   - ご自身の復号済み 2017-18 ゲームフォルダー（client_Release.exe と control_Release.exe があるフォルダー）。ゲームは
     含まれていません。
+  - DirectX 9: Microsoft の「DirectX End-User Runtime (June 2010)」。入っていなければ「設定する」が知らせます。
 
 インストール（初回のみ）
   1. ダウンロードしたファイルを専用のフォルダーに展開します。パスは英数字だけに
