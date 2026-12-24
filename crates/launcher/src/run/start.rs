@@ -591,6 +591,14 @@ impl Run<'_> {
         self.games.iter().any(|g| g.role == role && g.alive())
     }
 
+    /// [`wait_for`] a sign of `role`'s program while it runs; a DLL it ended for want of is the reason given.
+    fn wait_game(&self, what: Text, secs: u64, role: Role, test: impl FnMut() -> bool) -> Result<(), Failed> {
+        wait_for(what.clone(), secs, role.log(), || self.alive(role), test).map_err(|e| {
+            let log = fs::read_to_string(self.logs().join(role.log())).unwrap_or_default();
+            crate::missing_dll::cause(&what, logs::last_session(&log)).map_or(e, Failed)
+        })
+    }
+
     /// The program's id from its debugger's "launched NAME pid N" line, once it is there.
     fn launched(&self, role: Role) -> Option<u32> {
         launched_pid(&self.logs(), role.log())
@@ -837,12 +845,8 @@ impl Run<'_> {
             };
             self.start_game(Role::Server, p.control_args.clone(), &game, !self.debug, env)?;
             let said = std::cell::Cell::new(false);
-            wait_for(
-                Text::key("launcher.run_part_server"),
-                90,
-                Role::Server.log(),
-                || self.alive(Role::Server),
-                || match procs::listening_ports_result() {
+            self.wait_game(Text::key("launcher.run_part_server"), 90, Role::Server, || {
+                match procs::listening_ports_result() {
                     Ok(ports) => ports.contains(&p.control_port) && self.job_count(p.matcher()) >= p.match_engines,
                     // the table could not be read: that is not "the server is not up", and the job's programs are a
                     // weaker but honest sign; said once, so the log says why the wait is longer than usual
@@ -852,8 +856,8 @@ impl Run<'_> {
                         }
                         self.job_count(p.matcher()) >= p.match_engines
                     }
-                },
-            )?;
+                }
+            })?;
             if let Some(ctl) = self
                 .job_procs()
                 .into_iter()
@@ -1192,22 +1196,15 @@ impl Run<'_> {
         let skip = fs::metadata(&olog).map_or(0, |m| m.len() as usize);
         self.start_game(Role::Seat, args, &seat, false, env)?;
         let mut pid = None;
-        wait_for(
-            Text::key("launcher.run_part_seat").arg("n", n),
-            30,
-            Role::Seat.log(),
-            || self.alive(Role::Seat),
-            || {
-                pid = self.launched(Role::Seat);
-                pid.is_some()
-            },
-        )?;
+        self.wait_game(Text::key("launcher.run_part_seat").arg("n", n), 30, Role::Seat, || {
+            pid = self.launched(Role::Seat);
+            pid.is_some()
+        })?;
         let pid = pid.unwrap_or_default();
-        wait_for(
+        self.wait_game(
             Text::key("launcher.run_part_seat_window").arg("n", n),
             p.window_wait.as_secs(),
-            Role::Seat.log(),
-            || self.alive(Role::Seat),
+            Role::Seat,
             || procs::has_window(pid),
         )?;
         self.tell("  5/6 ", &Text::key("launcher.run_window_up").arg("n", n));

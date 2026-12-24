@@ -21,7 +21,7 @@ use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
 use super::{
     Error, Patch, Result, apply, imports, junction_target, load_settings, logowin_backup, make_dir,
-    merge_settings, read, rename_import, replace, save_settings, sha,
+    merge_settings, note_directx, read, rename_import, replace, save_settings, sha,
 };
 use crate::{Edition, Line};
 
@@ -542,9 +542,7 @@ fn check_game(kit: &Path, game: &Path, say: &Say) -> Result<()> {
             wow.join("winmm.dll").display()
         )));
     }
-    if !wow.join("d3dx9_40.dll").is_file() {
-        say.note(Line::key("setup.no_directx"));
-    }
+    note_directx(&wow, say.0);
     for (p, what) in [
         (game, "setup.game_path_letters"),
         (kit, "setup.kit_path_letters"),

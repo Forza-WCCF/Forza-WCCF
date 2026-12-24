@@ -639,6 +639,47 @@ fn a_seat_that_crashes_at_the_start_stops_everything() {
     );
 }
 
+/// Seat 1's program imports a DLL that is nowhere: Windows ends it before it runs, and the start names the DLL.
+#[test]
+fn a_seat_without_one_of_its_dlls_names_it() {
+    let top = tempfile::Builder::new().prefix("wccf-run-").tempdir().unwrap();
+    let (kit, seat) = scratch_kit(top.path());
+    importing("cg_gone.dll", &seat.join("standin_client.exe"));
+    let p = params("nodll", Shared::new());
+    let _control = TcpListener::bind(("127.0.0.1", p.control_port)).unwrap();
+    let _desk = seat_desk(p.seat_port);
+    let (ui, t) = run_on_thread(&kit, p, &["remote", "127.0.0.1"]);
+    let rc = ended_clean(&kit, top.path(), &ui, t, Duration::from_secs(90));
+    assert_eq!(rc, run::FAILED, "{}", ui.text());
+    let log = fs::read_to_string(kit.logs().join("run_seat1.txt")).unwrap();
+    assert!(log.contains("process exited, exit code 0xC0000135"), "{log}");
+    let cause = ui.last_cause();
+    assert!(
+        cause.starts_with("seat 1's window did not come up. Missing from the game folder: cg_gone.dll."),
+        "{cause}"
+    );
+    assert!(log.contains("missing DLLs: cg_gone.dll"), "{log}");
+}
+
+/// The search itself: a DLL that a DLL beside the program imports, and no false names for the api-ms ones or for one in
+/// a Microsoft.VC90 folder.
+#[test]
+fn missing_dlls_are_found_through_the_dlls_beside_the_program() {
+    let dir = tempfile::Builder::new().prefix("wccf-").tempdir().unwrap();
+    let exe = dir.path().join("game.exe");
+    let missing = |dll: &str| {
+        importing(dll, &exe);
+        launcher::missing_dll::names(&exe)
+    };
+    assert_eq!(missing("api-ms-x.dll"), [""; 0]);
+    assert_eq!(missing("msvcz90.dll"), ["msvcz90.dll"]);
+    fs::create_dir(dir.path().join("Microsoft.VC90.CRT")).unwrap();
+    fs::write(dir.path().join(r"Microsoft.VC90.CRT\msvcz90.dll"), b"").unwrap();
+    assert_eq!(missing("msvcz90.dll"), [""; 0]);
+    importing("d3dx9_99.dll", &dir.path().join("cg_here.dll"));
+    assert_eq!(missing("CG_here.dll"), ["d3dx9_99.dll"]);
+}
+
 /// Seat 1 hangs without a window: given up after its deadline, and ended with everything else.
 #[test]
 fn a_seat_that_never_shows_its_window_is_given_up() {
@@ -843,6 +884,14 @@ fn guarded_copy(to: &Path) {
     stand_in("fakegame_iphlp.exe", to);
     let mut exe = fs::read(to).unwrap();
     rename_import(&mut exe, b"iphlpapi.dll\0", b"wccfnet.dll");
+    fs::write(to, exe).unwrap();
+}
+
+/// fakegame_iphlp.exe with its IPHLPAPI.DLL import renamed to `dll` (12 letters at most).
+fn importing(dll: &str, to: &Path) {
+    stand_in("fakegame_iphlp.exe", to);
+    let mut exe = fs::read(to).unwrap();
+    rename_import(&mut exe, b"iphlpapi.dll\0", dll.as_bytes());
     fs::write(to, exe).unwrap();
 }
 

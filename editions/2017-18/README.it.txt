@@ -15,6 +15,7 @@ COSA SERVE
   - Windows 10 o 11, a 64 bit.
   - La vostra cartella del gioco 2017-18 già decifrata (quella con client_Release.exe e control_Release.exe). Il gioco
     non è incluso.
+  - DirectX 9: il "DirectX End-User Runtime (June 2010)" di Microsoft. CONFIGURA avvisa se manca.
 
 INSTALLAZIONE (una volta sola)
   1. Estraete il download in una cartella tutta sua, con un percorso semplice, ad es. C:\Games\Forza-WCCF-2017-18.

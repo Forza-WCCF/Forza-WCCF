@@ -13,6 +13,7 @@ pub mod home;
 pub mod job;
 pub mod lobby;
 pub mod logs;
+pub mod missing_dll;
 pub mod notice;
 pub mod release;
 pub mod report;

@@ -27,7 +27,7 @@ fn main() {
     let done = if undo {
         e1718::undo(kit, &game, &spec)
     } else {
-        e1718::run(kit, &game, &spec)
+        e1718::run(kit, &game, &spec, &|lead, l| println!("{lead}{l:?}"))
             .map(|r| {
                 for (k, _) in &r.0 {
                     println!("  ok    {k}");

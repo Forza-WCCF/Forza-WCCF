@@ -14,6 +14,7 @@ YOU NEED
   - Windows 10 or 11, 64-bit.
   - Your own decrypted 2017-18 game folder (the one with client_Release.exe and control_Release.exe). The game is not
     included.
+  - DirectX 9: Microsoft's "DirectX End-User Runtime (June 2010)". SET UP warns you if it is missing.
 
 INSTALL (once)
   1. Unzip this download into a folder of its own with a plain path, e.g. C:\Games\Forza-WCCF-2017-18.

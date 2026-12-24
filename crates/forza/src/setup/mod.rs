@@ -242,6 +242,13 @@ pub fn rename_import(data: &[u8], old: &[u8], new: &[u8]) -> Result<Vec<u8>> {
     Ok(d)
 }
 
+/// Says so when Windows' 32-bit folder `wow` lacks DirectX 9, which both editions' clients import.
+fn note_directx(wow: &Path, say: crate::Say) {
+    if !wow.join("d3dx9_40.dll").is_file() {
+        say("  NOTE  ", &Line::key("setup.no_directx"));
+    }
+}
+
 /// A folder link `link` to `target`, unless something is at `link` already.
 pub fn make_junction(link: &Path, target: &Path) -> Result<()> {
     if link.symlink_metadata().is_ok() {
@@ -420,7 +427,7 @@ pub fn kit_setup(
                 &Line::key("setup.undone_1718").arg("game", game.display()),
             );
         }),
-        (E1718, false) => e1718::run(kit, &game, &e1718::Spec::game())
+        (E1718, false) => e1718::run(kit, &game, &e1718::Spec::game(), say)
             .map(|r| {
                 r.0.iter()
                     .for_each(|(k, _)| say("  ok    ", &Line::Raw(k.to_string())))

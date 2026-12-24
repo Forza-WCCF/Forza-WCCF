@@ -133,7 +133,7 @@ pub fn hook_1011(programs: &[PathBuf]) -> Result<(), String> {
 }
 
 /// (DLL, the functions imported from it by name) for each import descriptor.
-fn import_list(exe: &[u8]) -> object::Result<Vec<(String, Vec<String>)>> {
+pub(crate) fn import_list(exe: &[u8]) -> object::Result<Vec<(String, Vec<String>)>> {
     let pe = PeFile32::parse(exe)?;
     let mut out = Vec::new();
     let Some(table) = pe.import_table()? else {

@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use super::{
     Error, Hash, Patch, Report, Result, apply, copy_in, logowin_backup, make_dir, make_junction,
-    merge_settings, original, put, read, rename_import, replace, sha,
+    merge_settings, note_directx, original, put, read, rename_import, replace, sha,
 };
 #[cfg(feature = "full")]
 use crate::cards::catalogue::Output;
@@ -485,8 +485,11 @@ pub fn setup_game(kit: &Path, game: &Path, spec: &Spec) -> Result<Report> {
 }
 
 /// The whole setup as the command line runs it: the game, the log and save folders, the kit's settings.
-pub fn run(kit: &Path, game: &Path, spec: &Spec) -> Result<Report> {
+pub fn run(kit: &Path, game: &Path, spec: &Spec, say: crate::Say) -> Result<Report> {
     let report = setup_game(kit, game, spec)?;
+    if let Some(wow) = spec.winmm.parent() {
+        note_directx(wow, say);
+    }
     let data = kit.join("data");
     make_dir(&data.join("logs"))?;
     make_dir(&data.join("save"))?;
@@ -786,6 +789,31 @@ mod tests {
         (kit, game, spec, [client, control, engine])
     }
 
+    /// The game's client imports d3dx9_40.dll: setup says when Windows' folder (here the fixture's) lacks it.
+    #[cfg_attr(
+        not(windows),
+        ignore = "setup makes seat1's folder links as Windows junctions"
+    )]
+    #[test]
+    fn setup_notes_a_missing_directx() {
+        let top = tempfile::tempdir().unwrap();
+        let (kit, game, spec, _) = fixture(top.path());
+        let notes = || {
+            let said = std::cell::RefCell::new(Vec::new());
+            run(&kit, &game, &spec, &|lead, l| {
+                said.borrow_mut().push((lead.to_owned(), l.clone()));
+            })
+            .unwrap();
+            said.into_inner()
+        };
+        assert_eq!(
+            notes(),
+            [("  NOTE  ".to_owned(), Line::key("setup.no_directx"))]
+        );
+        fs::write(top.path().join("d3dx9_40.dll"), "directx").unwrap();
+        assert_eq!(notes(), []);
+    }
+
     #[cfg_attr(
         not(windows),
         ignore = "setup makes seat1's folder links as Windows junctions"
@@ -802,7 +830,7 @@ mod tests {
         fs::rename(game.join("logowin.exe"), game.join(logowin_backup())).unwrap();
         fs::write(game.join("logowin.exe"), "old kit logowin.exe").unwrap();
 
-        let report = run(&kit, &game, &spec).unwrap();
+        let report = run(&kit, &game, &spec, &|_, _| {}).unwrap();
         assert_eq!(report.0.len(), 8);
         let record = fs::read_to_string(rt.join("setup-hashes.json")).unwrap();
         let json: serde_json::Value = serde_json::from_str(&record).unwrap();
@@ -881,7 +909,7 @@ mod tests {
         );
 
         let again = tree(&rt);
-        run(&kit, &game, &spec).unwrap();
+        run(&kit, &game, &spec, &|_, _| {}).unwrap();
         assert_eq!(tree(&rt), again, "a second run changes nothing");
 
         // a copied install (a copy turns seat1\'s hard links into files), then an update with a rebuilt guard: setup
@@ -889,7 +917,7 @@ mod tests {
         fs::remove_file(seat.join("wccfnet.dll")).unwrap();
         fs::write(seat.join("wccfnet.dll"), "kit wccfnet.dll").unwrap();
         fs::write(kit.join("bin/wccfnet.dll"), "kit wccfnet.dll, rebuilt").unwrap();
-        run(&kit, &game, &spec).unwrap();
+        run(&kit, &game, &spec, &|_, _| {}).unwrap();
         assert_eq!(
             fs::read(seat.join("wccfnet.dll")).unwrap(),
             b"kit wccfnet.dll, rebuilt"
@@ -921,7 +949,7 @@ mod tests {
         assert_eq!(after, before);
 
         // a damaged backup stops the undo before it changes anything
-        run(&kit, &game, &spec).unwrap();
+        run(&kit, &game, &spec, &|_, _| {}).unwrap();
         let patched = fs::read(game.join("client_Release.exe")).unwrap();
         let backup = rt.join("original/client_Release.exe");
         fs::write(&backup, b"damaged").unwrap();
@@ -930,7 +958,7 @@ mod tests {
         fs::write(&backup, &client).unwrap();
         undo(&kit, &game, &spec).unwrap();
         // a runtime set up before dmath.dll (no engine backup, the engine untouched): undo still works
-        run(&kit, &game, &spec).unwrap();
+        run(&kit, &game, &spec, &|_, _| {}).unwrap();
         fs::remove_file(rt.join("original/match_Release.exe")).unwrap();
         fs::write(game.join("match_Release.exe"), &engine).unwrap();
         undo(&kit, &game, &spec).unwrap();
@@ -938,7 +966,7 @@ mod tests {
         // a seat1 that setup did not make is neither used nor deleted
         fs::create_dir(&seat).unwrap();
         fs::write(seat.join("save.dat"), b"theirs").unwrap();
-        assert!(run(&kit, &game, &spec).is_err());
+        assert!(run(&kit, &game, &spec, &|_, _| {}).is_err());
         undo(&kit, &game, &spec).unwrap();
         assert_eq!(fs::read(seat.join("save.dat")).unwrap(), b"theirs");
     }
@@ -961,7 +989,7 @@ mod tests {
             None,
             "never set up: the guard check refuses it"
         );
-        run(&kit, &game, &spec).unwrap();
+        run(&kit, &game, &spec, &|_, _| {}).unwrap();
         assert_eq!(stale(&kit, &game), None, "current: left alone");
 
         let old_engine = |data: &[u8]| {
