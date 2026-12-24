@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DBG_CONTINUE, DBG_EXCEPTION_NOT_HANDLED, GetLastError, HANDLE, HWND, NTSTATUS,
+    CloseHandle, DBG_CONTINUE, DBG_EXCEPTION_NOT_HANDLED, GetLastError, HANDLE, HWND, NTSTATUS, STATUS_DLL_NOT_FOUND,
 };
 use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
 use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -1042,9 +1042,13 @@ pub fn run(opts: &Options, job: &Job, out: &mut dyn Write) -> io::Result<i32> {
                 }
                 EXIT_PROCESS_DEBUG_EVENT => {
                     // SAFETY: the union member this event code fills.
-                    let how = format!("exit code 0x{:08X}", unsafe { de.u.ExitProcess.dwExitCode });
+                    let exit = unsafe { de.u.ExitProcess.dwExitCode };
+                    let how = format!("exit code 0x{:08X}", exit);
                     if pid == main {
                         say!(out, "  t+{now:5.1}s process exited, {how}");
+                        if exit == STATUS_DLL_NOT_FOUND as u32 {
+                            say!(out, "  {}", crate::missing_dll::line(&opts.exe));
+                        }
                         main_exited = true;
                         // SAFETY: answers the event just received.
                         unsafe { ContinueDebugEvent(pid, tid, status) };
