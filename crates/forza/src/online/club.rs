@@ -92,9 +92,19 @@ pub struct Coach {
     pub titles: u32,
     pub created: i64,
     pub updated: i64,
+    /// Not in [`Club::stamp`]: a Launcher without the field must get the stamp it works out itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub today: Option<Today>,
     pub save: Option<Save>,
     pub injustice: Option<u32>,
     pub requests: Vec<Request>,
+}
+
+/// `coaches.day_plays` and `day_from`: the plays finished on the player's day that began at `from`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Today {
+    pub plays: u8,
+    pub from: i64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -324,9 +334,14 @@ impl Club {
         s
     }
 
-    /// A short hash of the club's JSON: equal stamps, equal clubs.
+    /// A short hash of the club's JSON without [`Coach::today`], which changes only with a save: equal stamps, equal
+    /// clubs.
     pub fn stamp(&self) -> String {
-        stamp_of(&serde_json::to_vec(self).unwrap_or_default())
+        let mut c = self.clone();
+        for k in &mut c.coaches {
+            k.today = None;
+        }
+        stamp_of(&serde_json::to_vec(&c).unwrap_or_default())
     }
 }
 
@@ -352,7 +367,8 @@ fn db_err(e: rusqlite::Error) -> String {
 pub fn export(db: &Connection, aime: u32) -> rusqlite::Result<Club> {
     let mut coaches: Vec<Coach> = db
         .prepare(
-            "SELECT coach_id, card_id, name1, name2, rec122, play_count, titles, created, updated FROM coaches
+            "SELECT coach_id, card_id, name1, name2, rec122, play_count, titles, created, updated,
+                    day_plays, day_from FROM coaches
              WHERE aime_id = ?1 ORDER BY coach_id",
         )?
         .query_map([aime], |r| {
@@ -366,6 +382,13 @@ pub fn export(db: &Connection, aime: u32) -> rusqlite::Result<Club> {
                 titles: r.get(6)?,
                 created: r.get(7)?,
                 updated: r.get(8)?,
+                today: match r.get(9)? {
+                    0 => None,
+                    plays => Some(Today {
+                        plays,
+                        from: r.get(10)?,
+                    }),
+                },
                 save: None,
                 injustice: None,
                 requests: Vec::new(),
@@ -451,9 +474,23 @@ pub(super) fn drop_guests(db: &Connection) -> rusqlite::Result<usize> {
 fn insert(db: &Connection, c: &Club) -> rusqlite::Result<()> {
     for k in &c.coaches {
         db.execute(
-            "INSERT INTO coaches (aime_id, coach_id, card_id, name1, name2, rec122, play_count, titles, created, updated)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![c.aime, k.coach, k.card, k.name1, k.name2, k.rec122, k.play_count, k.titles, k.created, k.updated],
+            "INSERT INTO coaches (aime_id, coach_id, card_id, name1, name2, rec122, play_count, titles, created, updated,
+                                  day_plays, day_from)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                c.aime,
+                k.coach,
+                k.card,
+                k.name1,
+                k.name2,
+                k.rec122,
+                k.play_count,
+                k.titles,
+                k.created,
+                k.updated,
+                k.today.as_ref().map_or(0, |t| t.plays),
+                k.today.as_ref().map_or(0, |t| t.from)
+            ],
         )?;
         if let Some(s) = &k.save {
             db.execute(
@@ -968,7 +1005,7 @@ pub fn serve(
         Ask::Get { aime, token, stamp } => match store.guest_club(aime, &token) {
             Ok(club) => {
                 let json = serde_json::to_vec(&club).unwrap_or_default();
-                let now = stamp_of(&json);
+                let now = club.stamp();
                 if now == stamp {
                     ("SAME\n".to_owned(), Vec::new(), String::new())
                 } else {

@@ -365,6 +365,8 @@ const RESP: &[(u16, usize, Zero)] = &[
         12,
         Zero::Safe("ctl sub_408C50 case only: 247 has no sender"),
     ),
+    // set: dataVSWeek +12, universalChamp nothingResult +354, todayPlayCount +412; the CS rank, results and
+    // prizes stay 0: none to report
     (250, 504, Zero::Handled),
     (
         256,
@@ -710,6 +712,14 @@ pub fn clear_uc_entry_date(block: &mut [u8]) {
     put_bits(block, UC_ENTRY_DATE_BIT, 25, 0);
 }
 
+/// SYSTEM_LAST_PLAY_DAY (client parameter #1, YYMMDD) in 25 bits of the save block, and SYSTEM_LAST_PLAY_TIME (#3333,
+/// HHMM) in 12: the player's local clock, set once at a play's end (client sub_804D80), so a save sent again repeats
+/// both.
+const LAST_PLAY_DAY_BIT: usize = 32;
+const LAST_PLAY_TIME_BIT: usize = 21_456;
+/// A day in seconds.
+const DAY: i64 = 86_400;
+
 /// Record +124 of a skip club: bit 4 (TitleHolder) of the mask `sub_792740` reads; with none of 1..8, 19, 21 set the
 /// club list shows "tutorial in progress".
 const SKIP_TITLES: u32 = 1 << 4;
@@ -766,6 +776,8 @@ CREATE TABLE IF NOT EXISTS coaches (
     titles     INTEGER NOT NULL DEFAULT 0,   -- record +124, SAVE_DATA_SET +3,216 (competition mask; 0 kept)
     created    INTEGER NOT NULL,
     updated    INTEGER NOT NULL,
+    day_plays  INTEGER NOT NULL DEFAULT 0,   -- plays finished on the player's day that began at `day_from`
+    day_from   INTEGER NOT NULL DEFAULT 0,   -- the player's midnight, on this server's clock
     PRIMARY KEY (aime_id, coach_id)
 );
 CREATE TABLE IF NOT EXISTS saves (
@@ -839,7 +851,7 @@ CREATE TABLE IF NOT EXISTS gt_promotions (
 ";
 
 /// `PRAGMA user_version` of a store this code has migrated.
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 /// The 0 -> 1 backfill of [`migrate`]: a club saved before `requests` existed keeps only its tail in `saves`, so its
 /// 277 is rebuilt from the row (ids at +4/+8/+12, kind at +24, block at +28, tail at +3,100) and the first card-in
@@ -886,8 +898,8 @@ fn backfill(tx: &rusqlite::Transaction) -> rusqlite::Result<()> {
 /// `PRAGMA user_version` 0 -> 1 runs [`backfill`]; 1 -> 2 only adds `purchases` (`CREATE TABLE IF NOT EXISTS` in
 /// [`SCHEMA`], every open); 2 -> 3 adds `gt_points` the same way and fills it from the stored 277s, each under the
 /// week it was saved in; 3 -> 4 only adds `gt_promotions` (`CREATE TABLE IF NOT EXISTS`); 4 -> 5 adds its `resent`
-/// column (0 on every stored grant). One transaction; nothing is dropped or rewritten, and an older server ignores
-/// the tables and the column.
+/// column (0 on every stored grant); 5 -> 6 adds `day_plays` and `day_from` to `coaches` (0 on every stored club). One
+/// transaction; nothing is dropped or rewritten, and an older server ignores the tables and the columns.
 fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     let version = db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
     if version >= SCHEMA_VERSION {
@@ -917,6 +929,17 @@ fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     )?;
     if !has {
         tx.execute_batch("ALTER TABLE gt_promotions ADD COLUMN resent INTEGER NOT NULL DEFAULT 0")?;
+    }
+    let has: bool = tx.query_row(
+        "SELECT count(*) > 0 FROM pragma_table_info('coaches') WHERE name = 'day_plays'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has {
+        tx.execute_batch(
+            "ALTER TABLE coaches ADD COLUMN day_plays INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE coaches ADD COLUMN day_from INTEGER NOT NULL DEFAULT 0",
+        )?;
     }
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()
@@ -1104,6 +1127,32 @@ impl Store {
         if n == 0 {
             return Ok(false);
         }
+        if kind == 2 {
+            let ended = |b: &[u8]| {
+                (
+                    get_bits(b, LAST_PLAY_DAY_BIT, 25),
+                    get_bits(b, LAST_PLAY_TIME_BIT, 12),
+                )
+            };
+            let stored: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT block FROM saves WHERE aime_id = ?1 AND coach_id = ?2",
+                    params![aime, coach],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let play = ended(&req[28..28 + BLOCK]);
+            // the client sends a save up to three times when no answer comes: the same play counts once
+            if stored.is_none_or(|b| b.len() != BLOCK || ended(&b) != play) {
+                let (at, hhmm) = (now(), i64::from(play.1));
+                tx.execute(
+                    "UPDATE coaches SET day_from = ?4, day_plays =
+                         CASE WHEN ?3 >= day_from AND ?3 < day_from + ?5 THEN min(255, day_plays + 1) ELSE 1 END
+                     WHERE aime_id = ?1 AND coach_id = ?2",
+                    params![aime, coach, at, at - (hhmm / 100 * 60 + hhmm % 100) * 60, DAY],
+                )?;
+            }
+        }
         tx.execute(
             "INSERT OR REPLACE INTO saves VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
@@ -1131,6 +1180,20 @@ impl Store {
         }
         tx.commit()?;
         Ok(true)
+    }
+
+    /// The plays a club has finished on the player's current day; 0 for no club.
+    fn plays_today(&self, aime: u32, coach: u32) -> rusqlite::Result<u8> {
+        let n = self
+            .0
+            .query_row(
+                "SELECT day_plays FROM coaches WHERE aime_id = ?1 AND coach_id = ?2
+                 AND ?3 >= day_from AND ?3 < day_from + ?4",
+                params![aime, coach, now(), DAY],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(n.unwrap_or(0))
     }
 
     /// The stored (block, version, size, 277, when) of a club.
@@ -1739,6 +1802,21 @@ fn answer(
         log(&format!(
             "rank answer (250): dataVSWeek {week} - a Universal Cup winner's client sends DATA_VS_ENTRY to the control"
         ));
+        // +412 is todayPlayCount (u8), the counter of the today-only mission (client sub_60FC40 0x610048, TOPICS
+        // sub_6E14E0); the client adds the play in progress itself and gives the title at its end (sub_510930
+        // 0x51226D). Request +4 Aime id, +12 coachId.
+        if payload.len() >= 16 {
+            let (aime, coach) = (u32_at(payload, 4), u32_at(payload, 12));
+            let st = store.lock().unwrap_or_else(PoisonError::into_inner);
+            match st.plays_today(aime, coach) {
+                Ok(n) => {
+                    body[412] = n;
+                    log(&format!("rank answer (250): coach {coach} plays today {n}"));
+                }
+                // a counter on a screen: a read error shows 0, it never fails the card-in
+                Err(e) => log(&format!("rank answer (250): plays today not read: {e}")),
+            }
+        }
     }
     if let Some((vs, peer)) = vs {
         vs.fill(cmd, payload, peer, &mut body);

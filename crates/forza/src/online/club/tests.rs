@@ -101,6 +101,7 @@ fn coach(aime: u32, coach: u32, card: u32, seed: u8) -> Coach {
         titles: 16,
         created: 100,
         updated: 200,
+        today: None,
         save: Some(Save {
             block,
             version: 12,
@@ -844,6 +845,68 @@ fn the_team_tag_ignores_the_swapped_ids() {
             tag(&home)
         )
     );
+}
+
+/// #506: a club's plays of today travel with it to an arcade and back, count on there, and stay out of the stamp: a
+/// released guest reads the copy without the field and must get the stamp the host sent.
+#[test]
+fn todays_plays_follow_the_club_to_an_arcade_and_back() {
+    let d = tempfile::tempdir().unwrap();
+    let home = Mutex::new(store_with(&d.path().join("home.db"), &club(1, &[(1, 3)])));
+    let host = Mutex::new(Store::open(&d.path().join("host.db")).unwrap());
+    let log: Log = Arc::new(|_: &str| {});
+    let play = |s: &Mutex<Store>, aime: u32, time: u32| {
+        let k = s.lock().unwrap().club(aime).unwrap().coaches.remove(0);
+        let mut block = k.save.unwrap().block;
+        put_bits(&mut block, 32, 25, 261224); // SYSTEM_LAST_PLAY_DAY
+        put_bits(&mut block, 21_456, 12, time); // SYSTEM_LAST_PLAY_TIME
+        let save = save_277(aime, k.coach, k.card, &block);
+        let (_, why) = super::super::gamesvr::ask_for_test(s, 277, &save, &log);
+        assert_eq!(why, None);
+    };
+    let today = |s: &Mutex<Store>, aime: u32| {
+        let k = s.lock().unwrap().club(aime).unwrap().coaches.remove(0);
+        let mut ask = vec![0u8; 48];
+        put(&mut ask, 4, aime);
+        put(&mut ask, 8, k.card);
+        put(&mut ask, 12, k.coach);
+        super::super::gamesvr::ask_for_test(s, 249, &ask, &log).0[412]
+    };
+    play(&home, 1, 1805);
+    play(&home, 1, 1822);
+    assert_eq!(today(&home, 1), 2);
+    let sent = home.lock().unwrap().club(1).unwrap();
+    // over the wire, as the desk reads it
+    let read: Club = serde_json::from_slice(&serde_json::to_vec(&sent).unwrap()).unwrap();
+    assert_eq!(read, sent);
+    let mut link = host
+        .lock()
+        .unwrap()
+        .import_guest(&read, 50, 2, &token(CODE))
+        .unwrap();
+    assert_eq!(today(&host, 50), 2);
+    play(&host, 50, 1840);
+    assert_eq!(today(&host, 50), 3);
+    let there = host.lock().unwrap().guest_club(50, &token(CODE)).unwrap();
+
+    // a released Launcher: the same JSON without the field, both ways
+    let mut json = serde_json::to_value(&there).unwrap();
+    let gone = json["coaches"][0].as_object_mut().unwrap().remove("today");
+    assert!(gone.is_some());
+    let released: Club = serde_json::from_value(json).unwrap();
+    assert_eq!(released.coaches[0].today, None);
+    assert_eq!(
+        stamp_of(&serde_json::to_vec(&released).unwrap()),
+        there.stamp()
+    );
+    released.check().unwrap();
+
+    home.lock()
+        .unwrap()
+        .write_home(&there, &mut link, 1, &sent.stamp())
+        .unwrap()
+        .unwrap();
+    assert_eq!(today(&home, 1), 3);
 }
 
 /// The host dies mid-session: the club stays marked out; the next start keeps the home copy, puts the last
