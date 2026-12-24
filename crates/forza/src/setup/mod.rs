@@ -16,13 +16,23 @@ pub mod e1011;
 pub mod e1718;
 
 /// What went wrong, for the player: a `ui.yml` line (the window words it in the player's language, the log in
-/// English), or raw words for what only support reads (a program's bytes, the 2010-11 steps).
+/// English).
 #[derive(Debug)]
 pub struct Error(pub Line);
 
 impl Error {
-    pub fn raw(words: impl fmt::Display) -> Self {
-        Self(Line::raw(words))
+    /// A game program whose bytes are not the expected ones; `detail`, in English, is for support.
+    pub fn program(detail: impl fmt::Display) -> Self {
+        Self(Line::key("setup.err_program").arg("detail", detail))
+    }
+
+    /// The same error after the name of the program it is about.
+    fn in_program(self, name: impl fmt::Display) -> Self {
+        Self(
+            Line::key("text.fail_in_file")
+                .arg("file", name)
+                .part("detail", self.0),
+        )
     }
 }
 
@@ -78,11 +88,18 @@ pub fn read(path: &Path) -> Result<Vec<u8>> {
 pub fn put(path: &Path, data: &[u8]) -> Result<()> {
     fs::write(path, data).at(path)?;
     if sha(&read(path)?) != sha(data) {
-        return Err(Error(
-            Line::key("setup.err_not_whole").arg("path", path.display()),
-        ));
+        return Err(not_whole(path));
     }
     Ok(())
+}
+
+fn not_whole(path: &Path) -> Error {
+    Error(Line::key("setup.err_not_whole").arg("path", path.display()))
+}
+
+/// Something setup did not make is where setup's own file or folder goes.
+fn not_ours(path: &Path) -> Error {
+    Error(Line::key("setup.err_seat_not_ours").arg("path", path.display()))
 }
 
 /// Writes `data` whole through a temporary file beside `path`, then swaps it in: a crash never leaves half a file, and
@@ -160,7 +177,7 @@ pub fn apply(data: &[u8], patches: &[Patch]) -> Result<Vec<u8>> {
     let mut d = data.to_vec();
     for p in patches {
         if p.new.len() != p.old.len() || d.get(p.at..p.at + p.old.len()) != Some(p.old) {
-            return Err(Error::raw(format!(
+            return Err(Error::program(format!(
                 "0x{:06X} is not the expected original bytes ({})",
                 p.at, p.what
             )));
@@ -173,14 +190,14 @@ pub fn apply(data: &[u8], patches: &[Patch]) -> Result<Vec<u8>> {
 fn u16_at(d: &[u8], at: usize) -> Result<usize> {
     let b = d
         .get(at..at + 2)
-        .ok_or_else(|| Error::raw("the program is cut short"))?;
+        .ok_or_else(|| Error::program("the program is cut short"))?;
     Ok(usize::from(u16::from_le_bytes([b[0], b[1]])))
 }
 
 fn u32_at(d: &[u8], at: usize) -> Result<usize> {
     let b = d
         .get(at..at + 4)
-        .ok_or_else(|| Error::raw("the program is cut short"))?;
+        .ok_or_else(|| Error::program("the program is cut short"))?;
     Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
 }
 
@@ -200,7 +217,7 @@ fn rva_off(d: &[u8], rva: usize) -> Result<usize> {
             return Ok(raw + rva - va);
         }
     }
-    Err(Error::raw(format!("{rva:#x} is in no section")))
+    Err(Error::program(format!("{rva:#x} is in no section")))
 }
 
 /// The file offsets of the 32-bit program's import names equal to `dll` (NUL-terminated), matched without regard to case.
@@ -233,7 +250,7 @@ pub fn rename_import(data: &[u8], old: &[u8], new: &[u8]) -> Result<Vec<u8>> {
     let hits = import_names(&d, old)?;
     let [at] = hits[..] else {
         let name = String::from_utf8_lossy(&old[..old.len() - 1]).into_owned();
-        return Err(Error::raw(format!(
+        return Err(Error::program(format!(
             "the program has {} {name} imports, expected 1",
             hits.len()
         )));
@@ -256,11 +273,13 @@ pub fn make_junction(link: &Path, target: &Path) -> Result<()> {
     }
     junction_to(target, link)?;
     if !link.is_dir() {
-        return Err(Error(
-            Line::key("setup.err_link").arg("path", link.display()),
-        ));
+        return Err(no_link_made(link));
     }
     Ok(())
+}
+
+fn no_link_made(link: &Path) -> Error {
+    Error(Line::key("setup.err_link").arg("path", link.display()))
 }
 
 #[cfg(windows)]
@@ -281,10 +300,7 @@ pub fn junction_target(_: &Path) -> Option<PathBuf> {
 
 #[cfg(not(windows))]
 fn junction_to(_: &Path, link: &Path) -> Result<()> {
-    Err(Error::raw(format!(
-        "{}: folder links need Windows",
-        link.display()
-    )))
+    Err(no_link_made(link))
 }
 
 /// Text as the kit's Python wrote it on Windows (text mode: CR LF line ends), so the files setup writes match.

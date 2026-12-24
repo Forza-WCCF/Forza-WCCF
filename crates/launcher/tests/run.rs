@@ -935,11 +935,11 @@ fn the_guard_reads_the_import_table() {
     rename_import(&mut exe, b"kernel32.dll\0", b"wccfnet.dll");
     rename_import(&mut exe, b"iphlpapi.dll\0", b"KERNEL32.dll");
     fs::write(&elsewhere, exe).unwrap();
-    let check = |p: &Path| launcher::guard::imports(&fs::read(p).unwrap());
+    let check = |p: &Path| launcher::guard::imports(&fs::read(p).unwrap()).map_err(|why| why.en());
     let why = check(&iphlp).unwrap_err();
     assert!(why.contains("still imports IPHLPAPI.DLL"), "{why}");
     let why = check(&plain).unwrap_err();
-    assert!(why.contains("does not import wccfnet.dll"), "{why}");
+    assert!(why.contains("does not load wccfnet.dll"), "{why}");
     let why = check(&elsewhere).unwrap_err();
     assert_eq!(why, "it imports IpRenewAddress from KERNEL32.dll");
     check(&guarded).unwrap();
@@ -1087,7 +1087,7 @@ fn a_2017_18_kit_that_is_not_guarded_starts_nothing() {
     refused("an unguarded control recorded as guarded", "still imports IPHLPAPI.DLL");
 
     fs::remove_file(top.path().join("setup-hashes.json")).unwrap();
-    refused("no record", "setup-hashes.json cannot be read");
+    refused("no record", "setup-hashes.json (");
 }
 
 /// A runtime whose path is not plain ASCII is checked by its real path before any ASCII junction exists (launcher::alias):
@@ -1219,7 +1219,7 @@ fn closing_seat_1_ends_the_2017_18_run() {
     writer.join().unwrap();
     let said = ui.text();
     assert!(
-        said.contains("Setting the game up again first") && said.contains("setup-hashes.json cannot be read"),
+        said.contains("Setting the game up again first") && said.contains("setup-hashes.json ("),
         "{said}"
     );
     assert_eq!(set_ups(top.path()), 1, "set up again once: {said}");

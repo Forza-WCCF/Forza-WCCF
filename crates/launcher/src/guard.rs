@@ -5,13 +5,15 @@
 //! recorded file is still the one setup made, and each guarded program's import table names wccfnet.dll and not
 //! IPHLPAPI.DLL.
 
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use object::LittleEndian as LE;
 use object::pe::ImageNtHeaders32;
 use object::read::pe::{Import, PeFile32};
 use sha2::{Digest, Sha256};
+
+use crate::run::Text;
 
 /// Setup's record, in the runtime folder (the one above the game folder).
 pub const HASHES: &str = "setup-hashes.json";
@@ -51,34 +53,54 @@ pub fn files(game: &Path, seat: &Path, [client, control, engine]: [&str; 3]) -> 
 
 /// The whole check for a game folder and its seat 1 (`client`, `control`, `engine`: the programs' names - the game's,
 /// or a test's stand-ins): Ok, or what is wrong.
-pub fn check(game: &Path, seat: &Path, client: &str, control: &str, engine: &str) -> Result<(), String> {
+pub fn check(game: &Path, seat: &Path, client: &str, control: &str, engine: &str) -> Result<(), Text> {
     let runtime = game.parent().unwrap_or(game);
     hashes(&runtime.join(HASHES), &files(game, seat, [client, control, engine]))?;
     for exe in [game.join(client), game.join(control), seat.join(client)] {
-        let data = fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
-        imports(&data).map_err(|why| format!("{}: {why}", exe.display()))?;
+        imports(&read(&exe)?).map_err(|why| in_file(&exe, why))?;
     }
     Ok(())
 }
 
+fn unreadable(path: &Path, e: &io::Error) -> Text {
+    Text::key("setup.err_file").arg("path", path.display()).arg("error", e)
+}
+
+fn read(path: &Path) -> Result<Vec<u8>, Text> {
+    fs::read(path).map_err(|e| unreadable(path, &e))
+}
+
+fn in_file(path: &Path, why: Text) -> Text {
+    Text::key("text.fail_in_file")
+        .arg("file", path.display())
+        .part("detail", why)
+}
+
 /// Every file's SHA-256 is the one `record` (setup-hashes.json) holds for it.
-pub fn hashes(record: &Path, files: &[(PathBuf, Vec<String>)]) -> Result<(), String> {
-    let text = fs::read_to_string(record).map_err(|e| format!("{} cannot be read ({e})", record.display()))?;
-    let json: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("{} is not JSON ({e})", record.display()))?;
+pub fn hashes(record: &Path, files: &[(PathBuf, Vec<String>)]) -> Result<(), Text> {
+    let text = fs::read_to_string(record).map_err(|e| unreadable(record, &e))?;
+    let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+        Text::key("setup.guard_record_bad")
+            .arg("path", record.display())
+            .arg("error", e)
+    })?;
     for (path, key) in files {
         let want = key
             .iter()
             .try_fold(&json, |v, k| v.get(k))
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| format!("{} has no hash for {}", record.display(), key.join(" ")))?;
-        let data = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            .ok_or_else(|| {
+                Text::key("setup.guard_no_entry")
+                    .arg("path", record.display())
+                    .arg("name", key.join(" "))
+            })?;
+        let data = read(path)?;
         let got: String = Sha256::digest(&data).iter().map(|b| format!("{b:02x}")).collect();
         if !got.eq_ignore_ascii_case(want.trim()) {
-            return Err(format!(
-                "{} is not the file Setup made (SHA-256 {got}, recorded {want})",
-                path.display()
-            ));
+            return Err(Text::key("setup.guard_changed")
+                .arg("path", path.display())
+                .arg("got", got)
+                .arg("want", want));
         }
     }
     Ok(())
@@ -86,18 +108,18 @@ pub fn hashes(record: &Path, files: &[(PathBuf, Vec<String>)]) -> Result<(), Str
 
 /// A 32-bit program's import table names wccfnet.dll, not IPHLPAPI.DLL, and takes none of the four calls from
 /// anywhere else.
-pub fn imports(exe: &[u8]) -> Result<(), String> {
-    let list = import_list(exe).map_err(|e| format!("not a 32-bit Windows program ({e})"))?;
+pub fn imports(exe: &[u8]) -> Result<(), Text> {
+    let list = import_list(exe).map_err(|e| Text::key("setup.guard_not_program").arg("error", e))?;
     import_rules(&list)
 }
 
 /// [`imports`]' rules over the import list; a refusal names only the blocked calls, not the DLL's other ones.
-fn import_rules(list: &[(String, Vec<String>)]) -> Result<(), String> {
+fn import_rules(list: &[(String, Vec<String>)]) -> Result<(), Text> {
     if list.iter().any(|(lib, _)| lib.eq_ignore_ascii_case("iphlpapi.dll")) {
-        return Err("it still imports IPHLPAPI.DLL: this is not the guarded copy".into());
+        return Err(Text::key("setup.guard_imports_windows").arg("dll", "IPHLPAPI.DLL"));
     }
     if !list.iter().any(|(lib, _)| lib.eq_ignore_ascii_case(WCCFNET)) {
-        return Err(format!("it does not import {WCCFNET}"));
+        return Err(Text::key("setup.guard_not_loaded").arg("dll", WCCFNET));
     }
     if let Some((lib, name)) = list
         .iter()
@@ -108,7 +130,9 @@ fn import_rules(list: &[(String, Vec<String>)]) -> Result<(), String> {
             .map(String::as_str)
             .filter(|n| BLOCKED.contains(n))
             .collect();
-        return Err(format!("it imports {} from {lib}", blocked.join(", ")));
+        return Err(Text::key("setup.guard_blocked")
+            .arg("calls", blocked.join(", "))
+            .arg("dll", lib));
     }
     Ok(())
 }
@@ -116,17 +140,20 @@ fn import_rules(list: &[(String, Vec<String>)]) -> Result<(), String> {
 /// The 2010-11 guard: the kit's hook (wccfk.dll) blocks IpReleaseAddress and IpRenewAddress inside each game program,
 /// which loads it through its WINMM.dll import that setup renamed to wccfk.dll.  A program with the original import
 /// would load Windows' winmm.dll and run unguarded.  (That the hook is the kit's own copy, the run checks itself.)
-pub fn hook_1011(programs: &[PathBuf]) -> Result<(), String> {
+pub fn hook_1011(programs: &[PathBuf]) -> Result<(), Text> {
     for exe in programs {
-        let data = fs::read(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+        let data = read(exe)?;
         if forza::setup::imports(&data, b"WINMM.dll\0") {
-            return Err(format!(
-                "{}: it still imports WINMM.dll, not Forza-WCCF's hook",
-                exe.display()
+            return Err(in_file(
+                exe,
+                Text::key("setup.guard_imports_windows").arg("dll", "WINMM.dll"),
             ));
         }
         if !forza::setup::imports(&data, b"wccfk.dll\0") {
-            return Err(format!("{}: it does not load wccfk.dll", exe.display()));
+            return Err(in_file(
+                exe,
+                Text::key("setup.guard_not_loaded").arg("dll", "wccfk.dll"),
+            ));
         }
     }
     Ok(())
@@ -179,14 +206,14 @@ mod tests {
             (a.clone(), vec!["a.exe".to_owned(), "guarded".to_owned()]),
             (b.clone(), vec!["b.dll".to_owned()]),
         ];
-        assert!(hashes(&record, &files).unwrap_err().contains("cannot be read"));
+        assert!(hashes(&record, &files).unwrap_err().en().contains("could not use"));
         let json = serde_json::json!({"a.exe": {"original": "00", "guarded": sha(b"guarded copy")},
                                       "b.dll": sha(b"the guard").to_lowercase()});
         fs::write(&record, json.to_string()).unwrap();
         hashes(&record, &files).unwrap();
 
         fs::write(&a, b"the original").unwrap();
-        let why = hashes(&record, &files).unwrap_err();
+        let why = hashes(&record, &files).unwrap_err().en();
         assert!(why.contains("a.exe is not the file Setup made"), "{why}");
         fs::write(&a, b"guarded copy").unwrap();
 
@@ -195,14 +222,15 @@ mod tests {
         assert!(
             hashes(&record, &files)
                 .unwrap_err()
+                .en()
                 .contains("no hash for a.exe guarded")
         );
         fs::write(&record, "{not json").unwrap();
-        assert!(hashes(&record, &files).unwrap_err().contains("is not JSON"));
+        assert!(hashes(&record, &files).unwrap_err().en().contains("is damaged"));
         fs::remove_file(&b).unwrap();
         let json = serde_json::json!({"a.exe": {"guarded": sha(b"guarded copy")}, "b.dll": sha(b"the guard")});
         fs::write(&record, json.to_string()).unwrap();
-        assert!(hashes(&record, &files).unwrap_err().contains("b.dll"));
+        assert!(hashes(&record, &files).unwrap_err().en().contains("b.dll"));
     }
 
     /// The list holds the match engine and dmath.dll in both folders: a changed engine or DLL is refused, and so is a
@@ -232,7 +260,7 @@ mod tests {
             ICMP: sha(ICMP.as_bytes()),
         });
         fs::write(&record, json.to_string()).unwrap();
-        let why = hashes(&record, &list).unwrap_err();
+        let why = hashes(&record, &list).unwrap_err().en();
         assert!(why.contains("no hash for match_Release.exe guarded"), "{why}");
         json[engine] = serde_json::json!({"original": "00", "guarded": sha(engine.as_bytes())});
         json[DMATH] = sha(DMATH.as_bytes()).into();
@@ -240,7 +268,7 @@ mod tests {
         hashes(&record, &list).unwrap();
         for (d, n) in [(&seat, DMATH), (&game, engine), (&seat, engine), (&game, DMATH)] {
             fs::write(d.join(n), b"changed").unwrap();
-            let why = hashes(&record, &list).unwrap_err();
+            let why = hashes(&record, &list).unwrap_err().en();
             assert!(why.contains(n) && why.contains("is not the file Setup made"), "{why}");
             fs::write(d.join(n), n).unwrap();
         }
@@ -251,9 +279,9 @@ mod tests {
         let dir = crate::scratch();
         let exe = dir.path().join("client.exe");
         fs::write(&exe, b"MZ nothing").unwrap();
-        let why = hook_1011(&[exe]).unwrap_err();
+        let why = hook_1011(&[exe]).unwrap_err().en();
         assert!(why.contains("does not load wccfk.dll"), "{why}");
-        let why = hook_1011(&[dir.path().join("gone.exe")]).unwrap_err();
+        let why = hook_1011(&[dir.path().join("gone.exe")]).unwrap_err().en();
         assert!(why.contains("gone.exe"), "{why}");
     }
 
@@ -269,7 +297,9 @@ mod tests {
                 ),
             ]
         };
-        let why = import_rules(&list(&["ExitProcess", "IpRenewAddress"])).unwrap_err();
+        let why = import_rules(&list(&["ExitProcess", "IpRenewAddress"]))
+            .unwrap_err()
+            .en();
         assert_eq!(why, "it imports IpRenewAddress from KERNEL32.dll");
         import_rules(&list(&["ExitProcess", "Sleep"])).unwrap();
     }
@@ -279,6 +309,7 @@ mod tests {
         assert!(
             imports(b"MZ nothing")
                 .unwrap_err()
+                .en()
                 .contains("not a 32-bit Windows program")
         );
     }

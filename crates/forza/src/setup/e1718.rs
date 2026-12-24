@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use super::{
     Error, Hash, Patch, Report, Result, apply, copy_in, logowin_backup, make_dir, make_junction,
-    merge_settings, note_directx, original, put, read, rename_import, replace, sha,
+    merge_settings, not_ours, note_directx, original, put, read, rename_import, replace, sha,
 };
 #[cfg(feature = "full")]
 use crate::cards::catalogue::Output;
@@ -303,7 +303,7 @@ const KIT_DLLS: [(&str, &str); 3] = [
 /// Why the runtime of `game` needs setup again for the kit in `kit`: an older setup made it (no or a lower
 /// "setup-version", as before det-math), or a kit file it holds is not this kit's (an update or new files unzipped over
 /// it). None: current, or never set up (no readable setup-hashes.json: the Launcher's guard check refuses that).
-pub fn stale(kit: &Path, game: &Path) -> Option<String> {
+pub fn stale(kit: &Path, game: &Path) -> Option<Line> {
     let rt = game.parent().unwrap_or(game);
     let record: serde_json::Value =
         serde_json::from_slice(&fs::read(rt.join("setup-hashes.json")).ok()?).ok()?;
@@ -313,9 +313,11 @@ pub fn stale(kit: &Path, game: &Path) -> Option<String> {
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(1);
     if made < VERSION {
-        return Some(format!(
-            "setup version {made}, this Forza-WCCF needs {VERSION}"
-        ));
+        return Some(
+            Line::key("setup.stale_version")
+                .arg("made", made)
+                .arg("needs", VERSION),
+        );
     }
     let bin = kit.join(Edition::E1718.layout().bin);
     let copies = KIT_DLLS
@@ -330,10 +332,11 @@ pub fn stale(kit: &Path, game: &Path) -> Option<String> {
         if let Ok(new) = fs::read(bin.join(name))
             && fs::read(&copy).ok() != Some(new)
         {
-            return Some(format!(
-                "{} is not this Forza-WCCF's {name}",
-                copy.display()
-            ));
+            return Some(
+                Line::key("setup.stale_file")
+                    .arg("path", copy.display())
+                    .arg("name", name),
+            );
         }
     }
     None
@@ -421,9 +424,7 @@ pub fn setup_game(kit: &Path, game: &Path, spec: &Spec) -> Result<Report> {
     // seat 1: junctions to game\'s folders, hard links to its files, its own exe and settings
     // a seat1\ that setup did not make holds someone else's files and saves: refuse it
     if seat.exists() && !seat.join(SEAT_MARK).is_file() && !rt.join("setup-hashes.json").is_file() {
-        return Err(Error(
-            Line::key("setup.err_seat_not_ours").arg("path", seat.display()),
-        ));
+        return Err(not_ours(&seat));
     }
     make_dir(&seat.join("local"))?;
     fs::write(seat.join(SEAT_MARK), b"made by Forza-WCCF setup\n")?;
@@ -470,7 +471,7 @@ pub fn setup_game(kit: &Path, game: &Path, spec: &Spec) -> Result<Report> {
     // the 2017-18 client starts the card-table helper from its own folder; with none there the game reads no cards
     let named = format!("./{FPR_EMU}");
     if !want.windows(named.len()).any(|w| w == named.as_bytes()) {
-        return Err(Error::raw(format!(
+        return Err(Error::program(format!(
             "seat 1's client no longer names {FPR_EMU}"
         )));
     }
@@ -1014,7 +1015,12 @@ mod tests {
         }
         fs::write(&path, record.to_string()).unwrap();
         let why = stale(&kit, &game).unwrap();
-        assert!(why.contains("setup version 1"), "{why}");
+        assert_eq!(
+            why,
+            Line::key("setup.stale_version")
+                .arg("made", 1)
+                .arg("needs", VERSION)
+        );
 
         // an engine that is not the pinned original: refused before anything changes
         old_engine(b"another engine");
@@ -1038,8 +1044,11 @@ mod tests {
             fs::write(kit.join("bin").join(n), format!("kit {n}, newer")).unwrap();
             let why = stale(&kit, &game).unwrap();
             assert!(
-                why.contains(n) && why.contains(&d.display().to_string()),
-                "{why}"
+                matches!(&why, Line::Key("setup.stale_file", a)
+                    if a.contains(&("name", Line::raw(n)))
+                        && a.iter().any(|(k, v)| *k == "path"
+                            && matches!(v, Line::Raw(p) if p.starts_with(&d.display().to_string())))),
+                "{why:?}"
             );
             setup_game(&kit, &game, &spec).unwrap();
             assert_eq!(stale(&kit, &game), None);

@@ -69,12 +69,12 @@ pub(crate) fn folder_step(kit: &Kit, folder: &str, undo: bool, ui: &dyn Ui) -> i
 /// 2017-18, before a start's guard check: why its runtime needs setup again. An older Forza-WCCF set it up (an update,
 /// new files unzipped over it; `e1718::stale`), or else `check`, the guard check, refuses it (no or an unreadable
 /// setup-hashes.json, a guarded file an update or an antivirus put back). None: it passes as it is.
-pub(crate) fn why_again(kit: &Kit, game: &Path, check: impl Fn() -> Result<(), String>) -> Option<Text> {
+pub(crate) fn why_again(kit: &Kit, game: &Path, check: impl Fn() -> Result<(), Text>) -> Option<Text> {
     match e1718::stale(kit.dir(), game) {
-        Some(why) => Some(Text::key("launcher.run_setup_again").arg("why", why)),
+        Some(why) => Some(Text::key("launcher.run_setup_again").part("why", why.into())),
         None => check()
             .err()
-            .map(|why| Text::key("launcher.run_setup_guard").arg("why", why)),
+            .map(|why| Text::key("launcher.run_setup_guard").part("why", why)),
     }
 }
 
@@ -185,5 +185,110 @@ mod tests {
             "card_no\tname\n",
             "one there is not built again"
         );
+    }
+
+    /// A `Ui` in one language that keeps the cause the status line gets.
+    struct Cause(forza_ui::Lang, std::cell::RefCell<String>);
+
+    impl Ui for Cause {
+        fn say(&self, _: &str) {}
+        fn lang(&self) -> forza_ui::Lang {
+            self.0
+        }
+        fn cause(&self, why: &str) {
+            why.clone_into(&mut self.1.borrow_mut());
+        }
+    }
+
+    /// A 2010-11 game folder with other programs in it: SET UP's cause is in the player's language (#438).
+    #[test]
+    fn a_wrong_2010_11_game_is_refused_in_the_players_language() {
+        let top = scratch();
+        let game = top.path().join("extracted");
+        std::fs::create_dir_all(&game).unwrap();
+        for exe in ["client_Release.exe", "control_Release.exe", "match_Release.exe"] {
+            std::fs::write(game.join(exe), b"another game").unwrap();
+        }
+        let kit = Kit::at(top.path().join("kit"));
+        let [en, it, ja] = forza_ui::Lang::ALL.map(|lang| {
+            let ui = Cause(lang, Default::default());
+            assert_eq!(folder_step(&kit, &game.display().to_string(), false, &ui), 1);
+            ui.1.into_inner()
+        });
+        assert!(en.contains("is not Rev D"), "{en}");
+        assert!(it.contains("non è la Rev D"), "{it}");
+        assert!(ja.contains("Rev D ではありません"), "{ja}");
+    }
+
+    /// Each reason a start sets the game up again is in the player's language, whole (#438).
+    #[test]
+    fn why_setup_runs_again_is_said_in_the_players_language() {
+        let top = scratch();
+        let kit = Kit::at(top.path().join("kit"));
+        let (game, seat) = (top.path().join("rt/game"), top.path().join("rt/seat1"));
+        for d in [&kit.dir().join("bin"), &game, &seat] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let record = top.path().join("rt/setup-hashes.json");
+        let said = |english: &str| {
+            let check = || crate::guard::check(&game, &seat, "client.exe", "control.exe", "match.exe");
+            let why = why_again(&kit, &game, check).unwrap();
+            let [en, it, ja] = forza_ui::Lang::ALL.map(|lang| why.get(lang));
+            assert!(en.contains(english), "{en}");
+            for other in [it, ja] {
+                assert!(!other.contains(english) && !other.contains("setup."), "{other}");
+            }
+        };
+        std::fs::write(&record, "{}").unwrap();
+        said("setup version 1");
+        std::fs::remove_file(&record).unwrap();
+        said("could not use");
+        std::fs::write(&record, "{not json").unwrap();
+        said("is damaged");
+        let current = format!(
+            r#"{{"setup-version": "{}", "client.exe": {{"guarded": "00"}}}}"#,
+            e1718::VERSION
+        );
+        std::fs::write(&record, current).unwrap();
+        std::fs::write(game.join("client.exe"), b"put back").unwrap();
+        said("is not the file Setup made");
+        std::fs::write(kit.dir().join("bin/wccfnet.dll"), b"a newer one").unwrap();
+        said("is not this Forza-WCCF's");
+    }
+
+    /// Every message of a failed setup or guard check has its own words in each language.
+    #[test]
+    fn setup_failures_have_words_in_three_languages() {
+        for key in [
+            "setup.err_file",
+            "setup.err_io",
+            "setup.err_not_whole",
+            "setup.err_missing",
+            "setup.err_not_original",
+            "setup.err_link",
+            "setup.err_seat_not_ours",
+            "setup.err_catalogue",
+            "setup.err_undo_not_original",
+            "setup.err_program",
+            "setup.err_already_patched",
+            "setup.err_not_rev_d",
+            "setup.err_no_winmm",
+            "setup.err_link_ntfs",
+            "setup.err_undo_text",
+            "setup.err_undo_seat",
+            "setup.err_undo_link",
+            "setup.stale_version",
+            "setup.stale_file",
+            "setup.guard_record_bad",
+            "setup.guard_no_entry",
+            "setup.guard_changed",
+            "setup.guard_not_program",
+            "setup.guard_imports_windows",
+            "setup.guard_not_loaded",
+            "setup.guard_blocked",
+        ] {
+            let [en, it, ja] = forza_ui::Lang::ALL.map(|lang| forza_ui::text(lang, key, &[]));
+            assert!(en != it && en != ja && !en.contains(key), "{key}: {en} / {it} / {ja}");
+        }
     }
 }
