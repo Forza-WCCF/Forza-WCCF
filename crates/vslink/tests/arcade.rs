@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use vslink::arcade::{self, ArcadeConfig, Ports, Role};
+use vslink::net::{loopback_udp, test_on_loopback};
 
 type Lines = Arc<Mutex<Vec<String>>>;
 
@@ -205,6 +206,7 @@ fn pair_with(
     stall: Option<Arc<AtomicBool>>,
     old: (Option<&'static [u8]>, Option<&'static [u8]>),
 ) -> Pair {
+    test_on_loopback();
     let dir = std::env::temp_dir().join(format!("vslink_arcade_{name}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -442,6 +444,7 @@ fn a_reader_that_never_reads() {
 
 #[test]
 fn a_join_without_a_host_fails_at_start() {
+    test_on_loopback();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (relay, _url, _server) = rt.block_on(iroh::test_utils::run_relay_server()).unwrap();
     let dir = std::env::temp_dir().join(format!("vslink_arcade_nohost_{}", std::process::id()));
@@ -752,7 +755,7 @@ fn new_and_new_compress() {
 
 /// An endpoint of 0.6.3 or before: only the plain ALPN, no frames.
 fn old_endpoint(p: &Pair, host: bool) -> iroh::Endpoint {
-    let mut b = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+    let mut b = loopback_udp(iroh::Endpoint::builder(iroh::endpoint::presets::Minimal))
         .relay_mode(iroh::RelayMode::Custom(p.relay.clone()))
         .ca_tls_config(CaTlsConfig::insecure_skip_verify())
         .clear_address_lookup();
@@ -1156,7 +1159,7 @@ fn a_bad_flow_frame_closes_the_link_and_a_fresh_one_carries_flows() {
 fn a_host_that_always_breaks_its_flow_stream_is_dialled_ever_slower() {
     let p = pair("badhost", 0, false);
     let host = p._rt.block_on(async {
-        let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        let ep = loopback_udp(iroh::Endpoint::builder(iroh::endpoint::presets::Minimal))
             .relay_mode(iroh::RelayMode::Custom(p.relay.clone()))
             .ca_tls_config(CaTlsConfig::insecure_skip_verify())
             .clear_address_lookup()

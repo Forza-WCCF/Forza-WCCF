@@ -73,6 +73,7 @@ struct Relay {
 }
 
 fn relay() -> Relay {
+    vslink::net::test_on_loopback();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (map, url, server) = rt.block_on(iroh::test_utils::run_relay_server()).unwrap();
     Relay {
@@ -350,7 +351,7 @@ async fn raw_guest(
     host: iroh::PublicKey,
     url: &iroh::RelayUrl,
 ) -> (iroh::Endpoint, iroh::endpoint::Connection) {
-    let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+    let ep = vslink::net::loopback_udp(iroh::Endpoint::builder(iroh::endpoint::presets::Minimal))
         .secret_key(iroh::SecretKey::generate())
         .relay_mode(iroh::RelayMode::Custom(map.clone()))
         .ca_tls_config(CaTlsConfig::insecure_skip_verify())
@@ -706,7 +707,8 @@ fn id_command_prints_own_id() {
 }
 
 /// Acceptance 4 (Windows only): the host's own Flycast may hold 0.0.0.0:10703; can the host still bind
-/// 127.0.0.11:10703 without SO_REUSEADDR?
+/// 127.0.0.11:10703 without SO_REUSEADDR? The wildcard socket is bound but never listens (a Windows Firewall prompt);
+/// that a second wildcard bind fails shows the bind alone holds the port.
 #[cfg(windows)]
 #[test]
 fn windows_binds_guest_address_beside_wildcard_without_reuseaddr() {
@@ -715,8 +717,14 @@ fn windows_binds_guest_address_beside_wildcard_without_reuseaddr() {
     wildcard
         .bind(&SocketAddr::from(([0, 0, 0, 0], 0)).into())
         .unwrap();
-    wildcard.listen(1).unwrap();
     let port = wildcard.local_addr().unwrap().as_socket().unwrap().port();
+    let second = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+    assert!(
+        second
+            .bind(&SocketAddr::from(([0, 0, 0, 0], port)).into())
+            .is_err(),
+        "0.0.0.0:{port} bound twice"
+    );
     let guest = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
     if let Err(e) = guest.bind(&SocketAddr::from(([127, 0, 0, 11], port)).into()) {
         panic!("binding 127.0.0.11:{port} beside 0.0.0.0:{port} without SO_REUSEADDR failed: {e}");
@@ -725,7 +733,7 @@ fn windows_binds_guest_address_beside_wildcard_without_reuseaddr() {
 }
 
 /// Windows reverse bind order: the host binds 127.0.0.11:P at startup; then Flycast starts and binds 0.0.0.0:P
-/// without SO_REUSEADDR.
+/// without SO_REUSEADDR. Only the bind: a wildcard `listen` raises a Windows Firewall prompt.
 #[cfg(windows)]
 #[test]
 fn windows_binds_wildcard_beside_guest_address_without_reuseaddr() {
@@ -740,5 +748,4 @@ fn windows_binds_wildcard_beside_guest_address_without_reuseaddr() {
     if let Err(e) = wildcard.bind(&SocketAddr::from(([0, 0, 0, 0], port)).into()) {
         panic!("binding 0.0.0.0:{port} beside 127.0.0.11:{port} without SO_REUSEADDR failed: {e}");
     }
-    wildcard.listen(1).unwrap();
 }
