@@ -949,7 +949,11 @@ fn ping_once(s: &UdpSocket, to: SocketAddr, seq: u32) -> i64 {
 ///
 /// ponytail: runs for the process's life, as the C's (the real game never unloads the panel); no stop flag.
 fn ping_watch(to: SocketAddr, log: fn(&str)) {
-    let s = match UdpSocket::bind("0.0.0.0:0") {
+    let host = match std::env::var_os("WCCFPANEL_LOOPBACK") {
+        Some(_) => Ipv4Addr::LOCALHOST, // tests only (fakegame.exe)
+        None => Ipv4Addr::UNSPECIFIED,
+    };
+    let s = match UdpSocket::bind((host, 0)) {
         Ok(s) => s,
         Err(e) => {
             return log(&format!(

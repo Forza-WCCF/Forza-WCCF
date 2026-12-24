@@ -170,6 +170,7 @@ fn params(tag: &str, shared: Arc<Shared>) -> Params {
         hook_imports: false, // fakegame.exe imports no WINMM.dll; a_program_without_the_hook_starts_nothing checks it
         setup_1718: set_up_nothing,
         run_links: env::temp_dir().join(format!("wccftest_links_{tag}_{pid}")),
+        loopback: true,
         shared,
         extra_watch: Default::default(),
     }
