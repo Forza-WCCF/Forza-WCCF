@@ -2183,7 +2183,7 @@ dependencies = [
 
 [[package]]
 name = "forza-panel"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "egui",
  "forza",
@@ -3490,7 +3490,7 @@ dependencies = [
 
 [[package]]
 name = "launcher"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "csv",
  "eframe",
@@ -7389,7 +7389,7 @@ dependencies = [
 
 [[package]]
 name = "wccf-installer"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aes",
  "anyhow",
