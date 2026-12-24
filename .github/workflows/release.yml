@@ -293,33 +293,36 @@ jobs:
           printf '| File | Microsoft | Engines flagging | Report |\n|---|---|---|---|\n' > "$out"
           # Every file is looked up and uploaded first, then one poll loop asks about all of them: VirusTotal analyses
           # them side by side instead of one file after another (about 5 minutes each, the wait this job spends).
-          names=(); shas=(); resp=(); prev=(); settled=()
+          names=(); shas=(); files=(); resp=(); prev=(); settled=(); after=()
           fail=0
+          # Uploads file $1. Over 32 MB the free API wants an upload URL.
+          upload() {
+            local url=$api/files
+            if [ "$(stat -c%s "$1")" -gt 33554432 ]; then url=$(vt "$api/files/upload_url" | jq -r .data); fi
+            vt -F "file=@$1" "$url" | jq -e .data.id >/dev/null
+          }
           for f in dist/*.zip dist/*.exe; do
             [ -e "$f" ] || continue
             name=$(basename "$f"); sha=$(sha256sum "$f" | cut -d' ' -f1)
             # upload only when VirusTotal does not have the hash yet: a known file needs no upload, and the 4
             # requests a minute go to the polls
             if [ "$(vt "$api/files/$sha" | jq -r '.data.id // empty')" != "$sha" ]; then
-              url=$api/files
-              # over 32 MB the free API wants an upload URL
-              if [ "$(stat -c%s "$f")" -gt 33554432 ]; then url=$(vt "$api/files/upload_url" | jq -r .data); fi
-              if ! vt -F "file=@$f" "$url" | jq -e .data.id >/dev/null; then
-                echo "::error::$name: the upload failed"; fail=1; continue
-              fi
+              if ! upload "$f"; then echo "::error::$name: the upload failed"; fail=1; continue; fi
               echo "uploaded $name"
             fi
-            names+=("$name"); shas+=("$sha"); resp+=(""); prev+=(-1); settled+=(0)
+            names+=("$name"); shas+=("$sha"); files+=("$f"); resp+=(""); prev+=(-1); settled+=(0); after+=(0)
           done
           # One poll of file $1's object, not /analyses/<id>: that id comes from the upload and 404s while the scan is
           # queued (the 0.6.0 run died there). It is settled once Microsoft has a verdict and the engine count stopped
-          # moving.
+          # moving, on an analysis newer than after[$1] (0 at first: any analysis).
           sample() {
-            local i=$1 a n ms
+            local i=$1 a n ms at
             a=$(vt "$api/files/${shas[i]}")
             n=$(jq -r '.data.attributes.last_analysis_stats | (.undetected + .malicious + .suspicious + .timeout) // 0' <<<"$a" 2>/dev/null || echo 0)
             ms=$(jq -r '.data.attributes.last_analysis_results.Microsoft.category // empty' <<<"$a" 2>/dev/null || true)
             resp[i]=$a
+            at=$(jq -r '.data.attributes.last_analysis_date // 0' <<<"$a" 2>/dev/null || echo 0)
+            if [ "${at:-0}" -le "${after[i]}" ]; then return; fi
             if [ -n "$ms" ] && [ "$n" = "${prev[i]}" ]; then settled[i]=1; fi
             prev[i]=$n
           }
@@ -354,7 +357,10 @@ jobs:
             # before it stops the release: the free API allows it, and a rescan is the only self-service there is.
             if [ "$ms" = malicious ] || [ "$ms" = suspicious ]; then
               echo "::warning::$name: Microsoft said $mst; asking VirusTotal for a fresh analysis"
-              vt -X POST "$api/files/$sha/analyse" >/dev/null || true
+              # an upload, not POST /files/<sha>/analyse: those requests stay queued for hours, an upload of the same
+              # bytes is analysed in minutes
+              after[i]=$(jq -r '.data.attributes.last_analysis_date // 0' <<<"$a")
+              upload "${files[i]}" || echo "::warning::$name: the upload for the fresh analysis failed"
               # the fresh analysis, polled on its own: it is the fail path, so the files beside it get no poll
               # 15 minutes, cut at 40 minutes into the step (the job's 45 minus downloads and 429 waits)
               prev[i]=-1; settled[i]=0
@@ -363,8 +369,13 @@ jobs:
                 sample "$i"
                 if [ "${settled[i]}" = 1 ]; then break; fi
               done
-              verdict "$i"
-              if [ -n "$mst" ]; then echo "::warning::$name: the fresh analysis says $mst"; fi
+              # only a finished fresh analysis replaces the first verdict: an API error or a partial report clears nothing
+              if [ "${settled[i]}" = 1 ]; then
+                verdict "$i"
+                echo "::warning::$name: the fresh analysis says $mst"
+              else
+                echo "::warning::$name: no fresh analysis finished in time; the first verdict stands"
+              fi
             fi
             printf '| %s | %s | %s %s | [report](https://www.virustotal.com/gui/file/%s) |\n' "$name" "$mst" "$bad" "${engines:+($engines)}" "$sha" >> "$out"
             case "$mst" in
