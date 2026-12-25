@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
-const MAGIC: [u8; 8] = [0xF1, 0xC0, 0x80, 0x44, 0xB4, 0x9E, 0xDA, 0x3C];
+pub(crate) const MAGIC: [u8; 8] = [0xF1, 0xC0, 0x80, 0x44, 0xB4, 0x9E, 0xDA, 0x3C];
 const HEADER: usize = 52;
 const RECORDS: usize = 6;
 const RECORD: usize = 76;
@@ -81,8 +81,8 @@ fn u32le(p: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(*p.get(at..)?.first_chunk()?))
 }
 
-/// Whether `p` starts like a frame-sync datagram (to report a layout the parser does not know, once).
-fn looks_like_sync(p: &[u8]) -> bool {
+/// Whether `p` starts like a frame-sync datagram (kind 10), whatever its layout after the header.
+pub(crate) fn looks_like_sync(p: &[u8]) -> bool {
     p.len() >= HEADER && p.first_chunk::<8>() == Some(&MAGIC) && u16le(p, 8) == Some(10)
 }
 
