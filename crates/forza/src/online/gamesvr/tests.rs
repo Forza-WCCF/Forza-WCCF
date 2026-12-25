@@ -1730,6 +1730,133 @@ fn a_save_clears_only_its_own_clubs_injustice_count() {
     assert_eq!(injustice(&store, b, 0), 5);
 }
 
+/// A play's end as the client sends it: the club's 277 with `day` (YYMMDD) and `time` (HHMM) of the player's clock in
+/// its block ([`LAST_PLAY_DAY_BIT`]).
+fn play_end(ids: [u32; 3], day: u32, time: u32) -> Vec<u8> {
+    let mut r = fixture(277, ids);
+    let block = &mut r[28..28 + BLOCK];
+    put_bits(block, LAST_PLAY_DAY_BIT, 25, day);
+    put_bits(block, LAST_PLAY_TIME_BIT, 12, time);
+    let sum = sum32(block);
+    put(&mut r, 5236, sum);
+    r
+}
+
+/// todayPlayCount (+412) of a club's 250 answer.
+fn plays_today(store: &Mutex<Store>, [aime, coach, card]: [u32; 3]) -> u8 {
+    let (body, why) = ask_store(store, 249, &fixture(249, [aime, card, coach]));
+    assert_eq!(why, None);
+    body[412]
+}
+
+/// #506: the today-only mission's counter (250 +412) is the club's finished plays of the player's day: one more at
+/// the next card-in, the same after a save sent again, per club, and 0 on another day.
+#[test]
+fn the_rank_answer_counts_todays_plays() {
+    let store = Mutex::new(Store::open(Path::new(":memory:")).unwrap());
+    // two clubs of one card; a card id apart from the coach id, so the request's two ids cannot be mixed up
+    let (a, b) = (new_club(&store), new_club(&store));
+    let card = ask_store(&store, 287, &fixture(287, a)).0;
+    let a = [a[0], a[1], u32_at(&card, 8)];
+    assert_ne!(a[1], a[2]);
+    let end = |ids, day, time| {
+        assert_eq!(ask_store(&store, 277, &play_end(ids, day, time)).1, None);
+    };
+    assert_eq!(plays_today(&store, a), 0);
+    end(a, 261224, 1805);
+    assert_eq!(plays_today(&store, a), 1);
+    end(a, 261224, 1805); // the client sends a save again when no answer came
+    assert_eq!(plays_today(&store, a), 1, "a save sent again");
+    end(a, 261224, 1822);
+    assert_eq!(plays_today(&store, a), 2);
+    // a save that ends no play (3: a new card)
+    let mut card = play_end(a, 261224, 1822);
+    card[24] = 3;
+    assert_eq!(ask_store(&store, 277, &card).1, None);
+    assert_eq!(plays_today(&store, a), 2);
+    assert_eq!(plays_today(&store, b), 0, "the card's other club");
+
+    // `days` later, or earlier (a clock set back)
+    let shift = |days: i64| {
+        store
+            .lock()
+            .unwrap()
+            .0
+            .execute("UPDATE coaches SET day_from = day_from - ?1", [days * DAY])
+            .unwrap();
+    };
+    shift(1);
+    assert_eq!(plays_today(&store, a), 0, "a new day");
+    end(a, 261225, 1805);
+    assert_eq!(plays_today(&store, a), 1);
+    shift(-2);
+    assert_eq!(plays_today(&store, a), 0, "a clock set back");
+    end(a, 261223, 900);
+    assert_eq!(plays_today(&store, a), 1);
+    // a u8 on the wire
+    store
+        .lock()
+        .unwrap()
+        .0
+        .execute("UPDATE coaches SET day_plays = 255", [])
+        .unwrap();
+    end(a, 261223, 915);
+    assert_eq!(plays_today(&store, a), 255);
+}
+
+/// The player's day ends at the player's midnight, which the save's own time gives: a play that ended at 23:59 is
+/// one of yesterday's two minutes later.
+#[test]
+fn a_day_of_plays_ends_at_the_players_midnight() {
+    let store = Mutex::new(Store::open(Path::new(":memory:")).unwrap());
+    let ids = new_club(&store);
+    assert_eq!(ask_store(&store, 277, &play_end(ids, 261224, 2359)).1, None);
+    assert_eq!(plays_today(&store, ids), 1);
+    let st = store.lock().unwrap();
+    let from: i64 =
+        st.0.query_row("SELECT day_from FROM coaches", [], |r| r.get(0))
+            .unwrap();
+    let left = from + DAY - now();
+    assert!((50..=60).contains(&left), "{left} s left of the day");
+}
+
+/// A version-5 store (no `day_plays`) keeps its clubs and starts counting.
+#[test]
+fn a_v5_store_starts_counting_and_loses_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gamesvr.db");
+    let store = Mutex::new(Store::open(&path).unwrap());
+    let ids = new_club(&store);
+    assert_eq!(ask_store(&store, 277, &play_end(ids, 261224, 1805)).1, None);
+    store
+        .lock()
+        .unwrap()
+        .0
+        .execute_batch(
+            "ALTER TABLE coaches DROP COLUMN day_plays; ALTER TABLE coaches DROP COLUMN day_from;
+             PRAGMA user_version = 5",
+        )
+        .unwrap();
+    let before = {
+        let st = store.lock().unwrap();
+        st.save(ids[0], ids[1], ids[2]).unwrap().unwrap()
+    };
+    drop(store);
+    let store = Mutex::new(Store::open(&path).unwrap());
+    {
+        let st = store.lock().unwrap();
+        let version: i64 =
+            st.0.query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(st.clubs(ids[0]).unwrap().len(), 1);
+        assert_eq!(st.save(ids[0], ids[1], ids[2]).unwrap().unwrap(), before);
+    }
+    assert_eq!(plays_today(&store, ids), 0);
+    assert_eq!(ask_store(&store, 277, &play_end(ids, 261224, 1822)).1, None);
+    assert_eq!(plays_today(&store, ids), 1);
+}
+
 /// A play's start (289 +1) and end (277 with its report) as the log says them; other 289s say nothing.
 #[test]
 fn match_lines_name_the_opponent_score_and_save() {
