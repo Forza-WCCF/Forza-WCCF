@@ -26,7 +26,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -35,6 +35,16 @@ use time::{OffsetDateTime, UtcOffset};
 /// Which edition's clients the server talks to. Only the seat desk and the relay differ (see [`desk::DeskConfig`],
 /// [`relay::RelayConfig`]).
 pub use forza::Edition;
+
+/// Seats 1-8 as bits 0-7: the desk sets a seat's bit when it frees the seat and clears it when someone takes the seat;
+/// the relay clears it once it has dealt with it ([`relay::RelayConfig::freed`]).
+pub type FreedSeats = Arc<AtomicU8>;
+
+/// `seat`'s bit in [`FreedSeats`] (0 for a number that is no seat).
+pub(crate) fn seat_bit(seat: u8) -> u8 {
+    1u8.checked_shl(u32::from(seat).wrapping_sub(1))
+        .unwrap_or(0)
+}
 
 static OFFSET: OnceLock<UtcOffset> = OnceLock::new();
 

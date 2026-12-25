@@ -141,6 +141,8 @@ pub struct DeskConfig {
     /// example: `docs/SELF-HOSTING.md`). Read again when its time changes; missing or unreadable = no notice, and a
     /// `start`/`end` that is not such a date drops the notice too (the log says why). None: never a notice.
     pub notice: Option<PathBuf>,
+    /// The match relay's view of seats this desk freed, when they run together (`forza-server all`).
+    pub freed: crate::FreedSeats,
 }
 
 /// An address check ([`DeskConfig::club_allow`]).
@@ -206,6 +208,7 @@ impl DeskConfig {
             host_stale: Duration::from_secs(45),
             old_host_stale: Duration::from_secs(15),
             ask_window: Duration::from_secs(60),
+            freed: Default::default(),
         }
     }
 }
@@ -614,6 +617,9 @@ fn serve(sh: &Shared, conn: TcpStream, peer: String) -> Option<TcpStream> {
         let mut st = lock(&sh.state);
         if st.leases.get(&seat).is_some_and(|l| l.1 == id) {
             st.leases.remove(&seat);
+            sh.cfg
+                .freed
+                .fetch_or(crate::seat_bit(seat), Ordering::Relaxed);
             if st.projector == Some(seat) {
                 st.projector = None;
             }
@@ -995,6 +1001,9 @@ fn session(
         st.next_id += 1;
         let id = st.next_id;
         st.leases.insert(seat, (peer.to_string(), id, dmath));
+        sh.cfg
+            .freed
+            .fetch_and(!crate::seat_bit(seat), Ordering::Relaxed);
         *lease = Some((seat, id));
         let show = !e1011 && st.projector.is_none();
         if show {

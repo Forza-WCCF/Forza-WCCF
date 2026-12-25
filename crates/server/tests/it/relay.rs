@@ -248,6 +248,127 @@ fn sync_packet(f: u16, value: impl Fn(u16) -> u32) -> Vec<u8> {
     p
 }
 
+/// Takes `seat` on the desk; dropping the connection leaves it.
+fn take_seat(desk: &forza_server::Handle, seat: u8) -> std::net::TcpStream {
+    use std::io::{Read, Write};
+    let mut c = std::net::TcpStream::connect(desk.addr()).unwrap();
+    c.write_all(format!("WANT SEAT {seat}\n").as_bytes())
+        .unwrap();
+    let mut b = [0u8; 64];
+    let n = c.read(&mut b).unwrap();
+    assert!(b[..n].starts_with(format!("SEAT {seat}").as_bytes()));
+    c
+}
+
+/// A desk and a relay that run together, as `forza-server all` starts them.
+fn desk_and_relay(
+    edition: Edition,
+    log: forza_server::Log,
+) -> (forza_server::Handle, forza_server::Handle) {
+    let mut d = forza_server::desk::DeskConfig::new(edition);
+    d.bind = "127.0.0.1".into();
+    d.port = 0;
+    let mut r = config(edition, 30.0);
+    r.freed = d.freed.clone();
+    let desk = forza_server::desk::start(d, log.clone()).unwrap();
+    (desk, start(r, log).unwrap())
+}
+
+/// `seat` sends `peer` one frame-sync packet.
+fn sync(s: &std::net::UdpSocket, seat: u8, peer: u8, f: u16, relay: std::net::SocketAddr) {
+    let d = [
+        b"WRL1D".as_slice(),
+        &[peer, seat],
+        &sync_packet(f, u32::from),
+    ]
+    .concat();
+    send(s, &d, relay);
+}
+
+/// What `s` received from the relay until it was quiet for 100 ms, without the frame-sync packets.
+fn not_syncs(s: &std::net::UdpSocket) -> Vec<Vec<u8>> {
+    s.set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let mut buf = [0u8; 600];
+    std::iter::from_fn(|| s.recv(&mut buf).ok().map(|n| buf[..n].to_vec()))
+        .filter(|p| p.len() != 10 + 520)
+        .collect()
+}
+
+/// The game's goodbye from `seat` at 127.0.0.1, byte for byte (`client_Release.exe` 0x4CDCA0: kind 8, 52 bytes).
+fn goodbye(seat: u8) -> Vec<u8> {
+    let head = "f1c08044b49eda3c080000000000000034000000";
+    [
+        b"WRL1F".as_slice(),
+        &[seat, 127, 0, 0, 1],
+        &unhex(head),
+        &[0; 32],
+    ]
+    .concat()
+}
+
+/// #486: seat 1 leaves mid-match. Its opponent's game keeps asking for the missing frame for up to ~18 s; the desk
+/// freeing the seat makes the relay send it seat 1's goodbye, once. Silence alone, with the seat held, sends none. Then
+/// the seat is taken again and a new match starts: no goodbye left over.
+#[test]
+fn a_seat_that_leaves_the_desk_mid_match_says_goodbye_to_its_opponent_once() {
+    let (log, lines) = capture();
+    let (desk, relay) = desk_and_relay(Edition::E1718, log);
+    let (lease, _lease2) = (take_seat(&desk, 1), take_seat(&desk, 2));
+    let (one, two) = (udp_client(), udp_client());
+    // seat 2 waits: its game sends the same frame again and again
+    let wait = |rounds: u16| -> Vec<Vec<u8>> {
+        (0..rounds)
+            .flat_map(|_| {
+                sync(&two, 2, 1, 20, relay.addr());
+                not_syncs(&two)
+            })
+            .collect()
+    };
+    for f in 10..20 {
+        sync(&one, 1, 2, f, relay.addr());
+        sync(&two, 2, 1, f, relay.addr());
+    }
+    assert!(not_syncs(&two).is_empty());
+    // a stall of over 3 s: both seats held
+    assert!(wait(30).is_empty(), "a goodbye on silence");
+    sync(&one, 1, 2, 20, relay.addr());
+    // seat 1 leaves
+    drop(lease);
+    assert_eq!(wait(40), [goodbye(1)]);
+    let text = lines.lock().unwrap().join("\n");
+    assert!(
+        text.contains("seat 1 left its match with seat 2: goodbye sent to seat 2"),
+        "{text}"
+    );
+    // a new match on the seat
+    let _lease = take_seat(&desk, 1);
+    let back = udp_client();
+    for f in 10..40 {
+        sync(&back, 1, 2, f, relay.addr());
+        sync(&two, 2, 1, f, relay.addr());
+        assert!(not_syncs(&two).is_empty(), "a stale goodbye");
+    }
+}
+
+/// 2010-11 keeps its own way: the same exit sends the opponent nothing.
+#[test]
+fn a_2010_11_seat_that_leaves_sends_no_goodbye() {
+    let (desk, relay) = desk_and_relay(Edition::E1011, capture().0);
+    let lease = take_seat(&desk, 1);
+    let (one, two) = (udp_client(), udp_client());
+    sync(&two, 2, 1, 10, relay.addr());
+    sync(&one, 1, 2, 10, relay.addr());
+    two.set_read_timeout(Some(LATE)).unwrap();
+    let mut buf = [0u8; 600];
+    assert_eq!(two.recv(&mut buf).unwrap(), 530, "traffic passes");
+    drop(lease);
+    for _ in 0..30 {
+        sync(&two, 2, 1, 11, relay.addr());
+        assert!(not_syncs(&two).is_empty());
+    }
+}
+
 #[test]
 fn the_desync_watch_logs_the_first_differing_frame_and_passes_every_packet() {
     let (log, lines) = capture();

@@ -10,7 +10,7 @@
 //! The 2010-11 kit ships the Windows build (`cargo xtask build` puts it in `programs\forza-server.exe`; its
 //! `Launcher.exe server` starts `forza-server all`). A Linux build is manual: `cargo build --release -p forza-server`.
 
-use crate::{Edition, Handle, Log, desk, file_log, init_clock, relay};
+use crate::{Edition, FreedSeats, Handle, Log, desk, file_log, init_clock, relay};
 use clap::Args;
 use clap::{Parser, Subcommand, ValueEnum};
 use forza::online::sessions::Sessions;
@@ -187,10 +187,12 @@ fn start_desk(
     club: Option<(PathBuf, Option<desk::Allow>)>,
     sessions: Option<Arc<Sessions>>,
     store: Option<&Path>,
+    freed: FreedSeats,
     log: Log,
 ) -> std::io::Result<Handle> {
     let mut c = desk::DeskConfig::new(ed);
     c.sessions = sessions;
+    c.freed = freed;
     // the operator's notice: beside the game server's store (`all`), else in data\ beside hold_projector.txt
     c.notice = c.notice.or_else(|| {
         Some(
@@ -230,8 +232,14 @@ fn start_desk(
     })
 }
 
-fn start_relay(ed: Edition, port: Option<u16>, log: Log) -> std::io::Result<Handle> {
+fn start_relay(
+    ed: Edition,
+    port: Option<u16>,
+    freed: FreedSeats,
+    log: Log,
+) -> std::io::Result<Handle> {
     let mut c = relay::RelayConfig::new(ed);
+    c.freed = freed;
     c.bind = bind();
     c.port = port.unwrap_or_else(|| env("WCCF_RELAY_PORT", c.port));
     c.forget = Duration::from_secs_f64(env("WCCF_RELAY_FORGET", 30.0));
@@ -382,6 +390,7 @@ where
                 None,
                 None,
                 None,
+                Default::default(),
                 file_log(log_file.clone()),
             )],
         ),
@@ -391,7 +400,12 @@ where
             log_file,
         } => (
             life.unwrap_or(day),
-            vec![start_relay(ed, *port, file_log(log_file.clone()))],
+            vec![start_relay(
+                ed,
+                *port,
+                Default::default(),
+                file_log(log_file.clone()),
+            )],
         ),
         Service::Gmsvr { port, g } => {
             need_1718(ed, "gmsvr");
@@ -430,6 +444,8 @@ where
             // players bring their clubs to the game server beside the desk (forza::online::club), unless
             // WCCF_CLUB_DB names another store; the game server's allowlist holds there too
             let club = (gmsvr && std::env::var_os("WCCF_CLUB_DB").is_none()).then(|| club_store(g));
+            // the desk tells the relay which seats left
+            let freed = FreedSeats::default();
             let services = vec![
                 start_desk(
                     ed,
@@ -439,9 +455,10 @@ where
                     club,
                     sessions.clone(),
                     Some(&g.store),
+                    freed.clone(),
                     file_log(desk_log.clone()),
                 ),
-                start_relay(ed, *relay_port, file_log(relay_log)),
+                start_relay(ed, *relay_port, freed, file_log(relay_log)),
             ];
             if let Some(name) = lan {
                 need_1718(ed, "--lan");

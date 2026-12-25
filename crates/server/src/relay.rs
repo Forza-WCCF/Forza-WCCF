@@ -9,13 +9,15 @@
 //! the match off the socket that plays.
 //! 2017-18's relay has no such rule. In 2017-18 the relay also runs the desync watch (`desync.rs`) on what passes: it
 //! only reads and logs.
+//! 2017-18 too: when the desk frees a seat whose opponent is still in a match with it, the relay sends that opponent the
+//! game's own goodbye from the seat, once (#486): the game then drops to the CPU at once, not after its frame wait.
 //!
 //! Test switch (never on by default): with `FORZA_RELAY_STALL_FILE` set, a number of milliseconds written to that file
 //! makes the relay drop every game packet (`D`) for that long, once; the file is removed when read. A one-PC stand-in
 //! for a network stall in the middle of a match (`E:\wccf-builds\stall-tolerance-20261028\LIVE.md`).
 
-use crate::desync::Watch;
-use crate::{Edition, Handle, Log};
+use crate::desync::{self, Watch};
+use crate::{Edition, FreedSeats, Handle, Log, seat_bit};
 use std::collections::BTreeMap;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
@@ -26,6 +28,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const MAGIC: &[u8; 4] = b"WRL1";
+
+/// A freed seat whose game was heard within this may only have lost its desk connection (the Launcher takes the seat
+/// again), so its match goes on; an opponent not heard within this is no longer in the match.
+const QUIET: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug)]
 pub struct RelayConfig {
@@ -40,6 +46,8 @@ pub struct RelayConfig {
     pub report: Duration,
     /// `FORZA_RELAY_STALL_FILE` (tests only): milliseconds written there drop all game packets that long.
     pub stall_file: Option<PathBuf>,
+    /// The seats the desk freed, when they run together (`forza-server all`).
+    pub freed: FreedSeats,
 }
 
 impl RelayConfig {
@@ -51,6 +59,7 @@ impl RelayConfig {
             forget: Duration::from_secs(30),
             report: Duration::from_secs(30),
             stall_file: None,
+            freed: Default::default(),
         }
     }
 }
@@ -65,9 +74,40 @@ struct Relay {
     ignored: BTreeMap<u8, u32>,
     /// seat moves to a new address, for the log's limit
     moves: BTreeMap<u8, u32>,
+    /// 2017-18: seat -> (opponent, when) of its last frame-sync packet, which a game sends only in a match
+    syncs: BTreeMap<u8, (u8, Instant)>,
+    /// freed seats not dealt with yet -> when the relay saw them freed
+    left: BTreeMap<u8, Instant>,
 }
 
 impl Relay {
+    /// A seat the desk freed whose opponent still waits for it, as (seat, opponent); each freed seat comes out at most
+    /// once. A seat taken again, or whose game plays on without its desk connection, does not come out.
+    fn gone(&mut self, now: Instant) -> Option<(u8, u8)> {
+        if self.cfg.edition != Edition::E1718 {
+            return None;
+        }
+        let freed = self.cfg.freed.load(Ordering::Relaxed);
+        self.left.retain(|s, _| freed & seat_bit(*s) != 0);
+        for seat in (1..=8).filter(|s| freed & seat_bit(*s) != 0) {
+            let since = *self.left.entry(seat).or_insert(now);
+            let last = self.syncs.get(&seat).map(|(_, t)| *t);
+            let plays = last.filter(|t| now - *t < QUIET);
+            if plays.is_some_and(|t| t < since + QUIET) {
+                continue; // its last packets, or a lost desk connection: the next looks tell
+            }
+            self.left.remove(&seat);
+            self.cfg.freed.fetch_and(!seat_bit(seat), Ordering::Relaxed);
+            let waits = |(_, (to, t)): &(&u8, &(u8, Instant))| *to == seat && now - *t < QUIET;
+            if plays.is_none()
+                && let Some((opponent, _)) = self.syncs.iter().find(waits)
+            {
+                return Some((seat, *opponent));
+            }
+        }
+        None
+    }
+
     /// Records `addr` as where `seat` is (`data`: a game packet, not a hello). False when another IP holds the seat
     /// and was heard within `forget` (2010-11 only).
     fn claim(&mut self, seat: u8, addr: SocketAddr, now: Instant, data: bool) -> bool {
@@ -133,6 +173,8 @@ fn run(cfg: RelayConfig, log: Log, sock: UdpSocket, stop: Arc<AtomicBool>) {
         rejects: BTreeMap::new(),
         ignored: BTreeMap::new(),
         moves: BTreeMap::new(),
+        syncs: BTreeMap::new(),
+        left: BTreeMap::new(),
     };
     let (mut counts, mut drops) = (BTreeMap::<(u8, u8), u32>::new(), BTreeMap::<u8, u32>::new());
     let mut send_errors = BTreeMap::<u8, u32>::new();
@@ -145,6 +187,18 @@ fn run(cfg: RelayConfig, log: Log, sock: UdpSocket, stop: Arc<AtomicBool>) {
         let now = Instant::now();
         if let Some(w) = watch.as_mut() {
             w.tick(now, &*r.log);
+        }
+        if let Some((seat, opponent)) = r.gone(now)
+            && let (Some((SocketAddr::V4(src), ..)), Some((target, ..))) =
+                (r.seats.get(&seat), r.seats.get(&opponent))
+            && let Some(f) = bye(&mut out, seat, src.ip().octets())
+        {
+            let sent = sock.send_to(f, target);
+            (r.log)(&format!(
+                "seat {seat} left its match with seat {opponent}: goodbye sent to seat {opponent}{}",
+                sent.err()
+                    .map_or(String::new(), |e| format!(" - failed: {e}"))
+            ));
         }
         if now >= next_report {
             let parts = [
@@ -239,6 +293,9 @@ fn run(cfg: RelayConfig, log: Log, sock: UdpSocket, stop: Arc<AtomicBool>) {
                 if !r.claim(from, addr, now, true) {
                     continue; // not this seat's owner: drop the packet
                 }
+                if r.cfg.edition == Edition::E1718 && desync::looks_like_sync(payload) {
+                    r.syncs.insert(from, (to, now));
+                }
                 let target = r
                     .seats
                     .get(&to)
@@ -284,6 +341,24 @@ fn frame<'a>(out: &'a mut [u8], parts: &[&[u8]]) -> Option<&'a [u8]> {
     out.get(..at)
 }
 
+/// `seat`'s goodbye as the 2017-18 game sends it when it drops a match: its 52-byte header alone, kind 8 (built by
+/// `client_Release.exe` `0x4CDCA0` for `0x4C5EC0`, read by `0x4C6270`; header layout in `desync.rs`).
+fn bye(out: &mut [u8], seat: u8, ip: [u8; 4]) -> Option<&[u8]> {
+    frame(
+        out,
+        &[
+            MAGIC,
+            &[b'F', seat],
+            &ip,
+            &desync::MAGIC,
+            &8u32.to_le_bytes(), // the kind, a u16, and 2 zero bytes
+            &[0; 4],
+            &52u32.to_le_bytes(),
+            &[0; 32],
+        ],
+    )
+}
+
 /// The test stall's milliseconds from `f`, which is removed; `None` while there is no file or no number in it yet.
 fn take_stall(f: &Path) -> Option<u64> {
     let ms = std::fs::read_to_string(f).ok()?.trim().parse().ok()?;
@@ -320,12 +395,101 @@ mod tests {
             rejects: BTreeMap::new(),
             ignored: BTreeMap::new(),
             moves: BTreeMap::new(),
+            syncs: BTreeMap::new(),
+            left: BTreeMap::new(),
         };
         (r, lines)
     }
 
     fn at(s: &str) -> SocketAddr {
         s.parse().unwrap()
+    }
+
+    /// Seat 1 and seat 2 in a match at `t0`, on a 2017-18 relay whose desk frees seats through `cfg.freed`.
+    fn in_match(t0: Instant) -> Relay {
+        let (mut r, _) = relay(Edition::E1718);
+        r.syncs.extend([(1, (2, t0)), (2, (1, t0))]);
+        r
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn a_freed_seat_comes_out_once_when_its_opponent_waits() {
+        let t0 = Instant::now();
+        let mut r = in_match(t0);
+        r.cfg.freed.fetch_or(seat_bit(1), Ordering::Relaxed);
+        r.syncs.insert(2, (1, t0 + ms(1900)));
+        // its last packets may still be on their way
+        assert_eq!(r.gone(t0 + ms(100)), None);
+        r.syncs.insert(1, (2, t0 + ms(200)));
+        assert_eq!(r.gone(t0 + ms(2100)), None);
+        assert_eq!(r.gone(t0 + ms(2200)), Some((1, 2)));
+        assert_eq!(r.gone(t0 + ms(2201)), None);
+        assert_eq!(r.cfg.freed.load(Ordering::Relaxed), 0);
+        // freed again (a resent release): the opponent dropped to the CPU and sends no frames any more
+        r.cfg.freed.fetch_or(seat_bit(1), Ordering::Relaxed);
+        assert_eq!(r.gone(t0 + ms(6000)), None);
+        assert_eq!(r.cfg.freed.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_silent_seat_the_desk_still_holds_never_comes_out() {
+        let t0 = Instant::now();
+        let mut r = in_match(t0);
+        for s in 1..60 {
+            let now = t0 + Duration::from_secs(s);
+            r.syncs.insert(2, (1, now));
+            assert_eq!(r.gone(now), None, "{s} s");
+        }
+    }
+
+    /// The Launcher's desk connection broke and it takes the seat back up to ~23 s later, the match playing on.
+    #[test]
+    fn a_seat_that_plays_on_without_its_desk_connection_keeps_its_match() {
+        let t0 = Instant::now();
+        let mut r = in_match(t0);
+        r.cfg.freed.fetch_or(seat_bit(1), Ordering::Relaxed);
+        let play = |r: &mut Relay, from: u64, to: u64| {
+            for i in from..to {
+                let now = t0 + ms(i * 100);
+                r.syncs.extend([(1, (2, now)), (2, (1, now))]);
+                assert_eq!(r.gone(now), None);
+            }
+        };
+        play(&mut r, 0, 30);
+        // a stall after that is a stall like any other
+        r.syncs.insert(2, (1, t0 + ms(8000)));
+        assert_eq!(r.gone(t0 + ms(8000)), None);
+        // taken back before the relay decided: nothing is left of the free
+        r.cfg.freed.fetch_or(seat_bit(1), Ordering::Relaxed);
+        play(&mut r, 81, 90);
+        r.cfg.freed.fetch_and(!seat_bit(1), Ordering::Relaxed);
+        r.syncs.insert(2, (1, t0 + ms(14_000)));
+        assert_eq!(r.gone(t0 + ms(14_000)), None);
+        assert!(r.left.is_empty());
+    }
+
+    #[test]
+    fn a_freed_seat_with_no_match_or_an_opponent_that_moved_on_tells_nobody() {
+        let t0 = Instant::now();
+        let now = t0 + ms(5000);
+        // seat 2 plays seat 3 now; seat 1 had played seat 2; seat 4 never played
+        let mut r = in_match(t0);
+        r.syncs.extend([(2, (3, now)), (3, (2, now))]);
+        r.cfg
+            .freed
+            .fetch_or(seat_bit(1) | seat_bit(4), Ordering::Relaxed);
+        assert_eq!(r.gone(now), None);
+        assert_eq!(r.cfg.freed.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn seat_bits() {
+        assert_eq!((1..=8).fold(0, |b, s| b | seat_bit(s)), 0xFF);
+        assert_eq!((seat_bit(0), seat_bit(1), seat_bit(9)), (0, 1, 0));
     }
 
     /// #467: a hello from one port, then the game data from a new port of the same IP (a router at kick-off). The
