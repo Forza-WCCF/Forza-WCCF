@@ -590,9 +590,18 @@ impl Run<'_> {
         self.games.iter().any(|g| g.role == role && g.alive())
     }
 
-    /// [`wait_for`] a sign of `role`'s program while it runs; a DLL it ended for want of is the reason given.
+    /// [`wait_for`] a sign of `role`'s program while it runs; a DLL it ended for want of is the reason given.  One still
+    /// running at the deadline hangs: a snapshot of it is saved before the run ends it (SAVE LOGS sends it).
     fn wait_game(&self, what: Text, secs: u64, role: Role, test: impl FnMut() -> bool) -> Result<(), Failed> {
         wait_for(what.clone(), secs, role.log(), || self.alive(role), test).map_err(|e| {
+            // job_procs: still running, and ours
+            if let Some(pid) = self.launched(role)
+                && let Some(q) = self.job_procs().into_iter().find(|q| q.pid == pid)
+                && let Some(line) =
+                    crate::debug::dump_one(pid, &q.name, "did not come up", &self.kit.data().join("dumps"))
+            {
+                logs::append(&self.logs().join("run_launcher.txt"), &line);
+            }
             let log = fs::read_to_string(self.logs().join(role.log())).unwrap_or_default();
             crate::missing_dll::cause(&what, logs::last_session(&log)).map_or(e, Failed)
         })

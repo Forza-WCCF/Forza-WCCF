@@ -114,22 +114,22 @@ pub fn dump_running(game: &Path, folder: &Path) -> Vec<String> {
             "client_release.exe" | "match_release.exe"
         )
     }) {
-        // SAFETY: the handle is checked, used for the one call and closed.
-        let h = unsafe {
-            OpenProcess(
-                PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_DUP_HANDLE,
-                0,
-                p.pid,
-            )
-        };
-        if h.is_null() {
-            continue;
-        }
-        lines.push(write(h, p.pid, &p.name, "SAVE LOGS", folder, false));
-        // SAFETY: as above.
-        unsafe { CloseHandle(h) };
+        lines.extend(dump_one(p.pid, &p.name, "SAVE LOGS", folder));
     }
     lines
+}
+
+/// A lean snapshot of the running program `pid`, into `folder`, and its line for the log.  None: it cannot be opened.
+pub(crate) fn dump_one(pid: u32, name: &str, why: &str, folder: &Path) -> Option<String> {
+    // SAFETY: the handle is checked, used for the one call and closed.
+    let h = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_DUP_HANDLE, 0, pid) };
+    if h.is_null() {
+        return None;
+    }
+    let line = write(h, pid, name, why, folder, false);
+    // SAFETY: as above.
+    unsafe { CloseHandle(h) };
+    Some(line)
 }
 
 #[cfg(test)]
