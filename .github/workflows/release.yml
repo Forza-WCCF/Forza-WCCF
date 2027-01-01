@@ -17,6 +17,10 @@ on:
         description: Release candidate version, e.g. 0.7.0 (empty = the version from git describe)
         required: false
         default: ''
+      installer:
+        description: Build the installer too (off = the release has none)
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -135,7 +139,7 @@ jobs:
     name: installer
     needs: candidate
     # a dispatch only, as the kit's job: a tag push takes the candidate's files in job candidate, or stops there
-    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' }}
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.installer }}
     runs-on: windows-2025-vs2026
     timeout-minutes: 120
     defaults:
@@ -178,21 +182,24 @@ jobs:
           if-no-files-found: error
 
   # The kit and the installer are built side by side; this job makes the one `dist` artifact the later jobs and the
-  # candidate rule read, with the same file names and the same SHA256SUMS.txt a single job made.
+  # candidate rule read, with the same file names and the same SHA256SUMS.txt a single job made. With the input
+  # `installer` off, `dist` is the kit alone; the installer job must then be skipped, and must have succeeded otherwise.
   merge:
     name: merge
     needs: [build, installer]
-    if: ${{ !cancelled() && needs.build.result == 'success' && needs.installer.result == 'success' }}
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.installer.result == (inputs.installer && 'success' || 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
       FORZA_VERSION: ${{ inputs.version }}
+      INSTALLER: ${{ inputs.installer }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist-kit
           path: dist
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.installer
         with:
           name: dist-installer
           path: dist
@@ -202,7 +209,9 @@ jobs:
           V=$(printf '%s' "$FORZA_VERSION" | tr -d '[:space:]')
           if [ -z "$V" ] && [ "$GITHUB_REF_TYPE" = tag ]; then V=${GITHUB_REF_NAME#v}; fi
           if [ -n "$V" ]; then
-            ls "dist/Forza-WCCF-2017-18-$V.zip" "dist/Forza-WCCF-Installer-$V-windows-x64.exe" || { echo "::error::the files do not carry $V"; exit 1; }
+            want=("dist/Forza-WCCF-2017-18-$V.zip")
+            if [ "$INSTALLER" != false ]; then want+=("dist/Forza-WCCF-Installer-$V-windows-x64.exe"); fi
+            ls "${want[@]}" || { echo "::error::the files do not carry $V"; exit 1; }
           fi
           cd dist
           find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%f\n' | sort | xargs sha256sum > "$RUNNER_TEMP/sums"
