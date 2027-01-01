@@ -7,7 +7,7 @@ use super::check::{
     test_commands, test_filter, tests, wide_scope,
 };
 use super::installer::LICENSES;
-use super::package::{keep_frozen, parse_freeze, source_txt};
+use super::package::{FROZEN, keep_frozen, parse_freeze, source_txt};
 use super::scrub::{mask, names_publisher, publisher};
 use super::stage::{version_from_describe, version_override};
 use super::the_host::{outside_target, remap_flags};
@@ -637,10 +637,14 @@ fn quick_tests_the_changed_crates_and_their_dependents() {
 }
 
 #[test]
-fn the_frozen_hash_file_parses() {
-    let ([hash, tag, commit], _) =
-        parse_freeze(include_str!("../../editions/2017-18/fpr_emu.sha256")).unwrap();
-    assert!(tag.starts_with('v') && commit.len() == 40 && hash.len() == 64);
+fn the_frozen_hash_files_parse() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    for f in FROZEN {
+        let text = fs::read_to_string(root.join(f.record)).unwrap();
+        let ([hash, tag, commit], _) = parse_freeze(&text).unwrap();
+        assert!(tag.starts_with('v') && commit.len() == 40 && hash.len() == 64);
+    }
+    let (hash, tag, commit) = ("0".repeat(64), "v0.7.2", "0".repeat(40));
     assert!(parse_freeze("abc v0.6.1 33f4591e").is_err());
     assert!(parse_freeze("").is_err());
     assert!(parse_freeze(&format!("{hash} {tag} {commit} freeze")).is_err());
@@ -652,10 +656,29 @@ fn a_pinned_freeze_file_wins_over_changed_sources() {
     let commit = "bf787185b98b61beebbb52e0d4adff33cb8a4c18";
     let changed = "native/common/src/lib.rs\n";
     let (_, pinned) = parse_freeze(&format!("{hash} v0.7.2 {commit} pin")).unwrap();
-    assert!(pinned && keep_frozen(pinned, changed));
+    assert!(pinned && keep_frozen(pinned, changed, None).unwrap());
     let (_, pinned) = parse_freeze(&format!("{hash} v0.7.2 {commit}")).unwrap();
-    assert!(!pinned && !keep_frozen(pinned, changed));
-    assert!(keep_frozen(pinned, "\n"));
+    assert!(!pinned && !keep_frozen(pinned, changed, None).unwrap());
+    assert!(keep_frozen(pinned, "\n", None).unwrap());
+}
+
+/// The panel's pin lets shared crates change, never the panel's own sources: a release would ship without the change.
+#[test]
+fn a_pinned_panel_refuses_a_change_of_its_own_sources() {
+    let panel = FROZEN
+        .iter()
+        .find(|f| f.record.contains("forza_panel"))
+        .unwrap();
+    let shared = "crates/forza/src/kit.rs\ncrates/forza-ui/src/panel.rs\n";
+    assert!(keep_frozen(true, shared, panel.own).unwrap());
+    let own = "crates/forza/src/kit.rs\ncrates/panel/src/lib.rs\n";
+    let e = keep_frozen(true, own, panel.own).unwrap_err().to_string();
+    assert!(
+        e.contains("crates/panel/") && e.contains("remove the pin"),
+        "{e}"
+    );
+    // the pin removed: a fresh build
+    assert!(!keep_frozen(false, own, panel.own).unwrap());
 }
 
 #[test]

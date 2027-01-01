@@ -134,7 +134,8 @@ codegen-units = 4
 # 1.0.2 candidate (56b7b9be, 9 078 784 bytes; the local Defender clean), whose panel differs from 1.0.1's only in text.
 # The same sources built locally at "z"/8 were flagged too, so six other shapes were measured there: "z"/4 and 2/1 were
 # flagged on the first VirusTotal analysis, "z"/2 on the second, "s"/8 and "s"/1 on the third. One unit (ca049edd,
-# 9 044 480 bytes, the smallest) stayed undetected on all three, 19:15 to 19:46 UTC, 4/74 from other engines. The verdict
+# 9 044 480 bytes, the smallest) stayed undetected on all three, 19:15 to 19:46 UTC, 4/74 from other engines. CI's own
+# "z"/1 build (a5482f17) was flagged in 2 of 3, so 1.0.2 ships 1.0.1's file (editions/2017-18/forza_panel.sha256). The verdict
 # flips, and "z"/1 itself was flagged on a 0.7.3 candidate: take three analyses at least 5 minutes apart before changing this again,
 # and scan the candidate's own file (docs/RELEASING.md, "Antivirus verdicts"). lto and panic cannot be set per package.
 opt-level = "z"

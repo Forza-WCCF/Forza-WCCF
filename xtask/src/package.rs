@@ -94,8 +94,20 @@ pub(crate) fn package(root: &Path, kit: &Path, name: &str, is_1011: bool) -> Res
         );
     }
 
-    if !is_1011 && let Err(e) = freeze_fpr_emu(root, kit) {
-        println!("warning: FPR_Emu.exe is built fresh, not taken from the release: {e:#}");
+    for f in FROZEN.iter().filter(|_| !is_1011) {
+        if let Err(e) = freeze(root, kit, f) {
+            // a local build goes on; a release must not ship a fresh build of a file held back for its antivirus verdict
+            ensure!(
+                f.own.is_none() || build_version(root).contains("-dev"),
+                "{}: a release ships only the file {} names: {e:#}",
+                f.file,
+                f.record
+            );
+            println!(
+                "warning: {} is built fresh, not taken from the release: {e:#}",
+                f.file
+            );
+        }
     }
 
     // every program must carry its version information: a nameless unsigned program is what Windows Defender's
@@ -258,17 +270,44 @@ pub(crate) fn package(root: &Path, kit: &Path, name: &str, is_1011: bool) -> Res
     Ok(())
 }
 
-/// The 2017-18 `bin/FPR_Emu.exe` keeps the bytes of the last release while its sources are unchanged, so a release does
-/// not put a new binary in front of the antivirus engines (docs/RELEASING.md, "Antivirus verdicts"). The file holds the
-/// sha256 of that release's file, its tag and the commit it was built from.
-pub(crate) const FREEZE_FILE: &str = "editions/2017-18/fpr_emu.sha256";
-/// What FPR_Emu.exe is built from besides Cargo.lock and the toolchain: its crate, the common crate and its icon.
-/// shortcut: `crates/launcher/version_rc.rs` (shared with every program) is not here, it changed in 0.6.2 without
-/// changing this exe; add it back when its output for fpr_emu changes.
-pub(crate) const FREEZE_SRC: &[&str] = &[
-    "native/programs",
-    "native/common",
-    "assets/logo/forza-wccf-small.ico",
+/// A program of the 2017-18 kit that keeps the bytes of an earlier release while its sources are unchanged, so a release
+/// does not put a new binary in front of the antivirus engines (docs/RELEASING.md, "Antivirus verdicts").
+pub(crate) struct Frozen {
+    /// Its path in the kit.
+    file: &'static str,
+    /// The file with the sha256 of that release's file, its tag and the commit it was built from ([`parse_freeze`]).
+    pub(crate) record: &'static str,
+    /// What it is built from besides the root Cargo.toml, Cargo.lock and the toolchain.
+    /// shortcut: `crates/launcher/version_rc.rs` (shared with every program) is not here, it changed in 0.6.2 without
+    /// changing FPR_Emu.exe; add it back when its output for these files changes.
+    src: &'static [&'static str],
+    /// Set for a file whose fresh build must not reach a release: its own sources, whose change a pin refuses to hide.
+    pub(crate) own: Option<&'static str>,
+}
+pub(crate) const FROZEN: &[Frozen] = &[
+    Frozen {
+        file: "bin/FPR_Emu.exe",
+        record: "editions/2017-18/fpr_emu.sha256",
+        src: &[
+            "native/programs",
+            "native/common",
+            "assets/logo/forza-wccf-small.ico",
+        ],
+        own: None,
+    },
+    Frozen {
+        file: "overlay/forza_panel.dll",
+        record: "editions/2017-18/forza_panel.sha256",
+        src: &[
+            "crates/panel",
+            "crates/forza",
+            "crates/forza-ui",
+            "native/common",
+            "assets/panel",
+            "assets/logo",
+        ],
+        own: Some("crates/panel/"),
+    },
 ];
 
 /// `<sha256> <tag> <commit> [pin]`: `pin` keeps the release's file even when the sources changed since `commit`.
@@ -277,52 +316,60 @@ pub(crate) fn parse_freeze(text: &str) -> Result<([&str; 3], bool)> {
     let pinned = match words.get(3) {
         None => false,
         Some(&"pin") => true,
-        Some(w) => anyhow::bail!("{FREEZE_FILE} wants `<sha256> <tag> <commit> [pin]`, not `{w}`"),
+        Some(w) => anyhow::bail!("wanted `<sha256> <tag> <commit> [pin]`, not `{w}`"),
     };
     let Ok([hash, tag, commit]) = <[&str; 3]>::try_from(&words[..3.min(words.len())]) else {
-        anyhow::bail!("{FREEZE_FILE} wants `<sha256> <tag> <commit> [pin]`");
+        anyhow::bail!("wanted `<sha256> <tag> <commit> [pin]`");
     };
     ensure!(
         hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
-        "{FREEZE_FILE}: {hash} is not a sha256"
+        "{hash} is not a sha256"
     );
     Ok(([hash, tag, commit], pinned))
 }
 
-/// Whether the release's file ships: a pin always wins, otherwise only while the sources are unchanged.
-pub(crate) fn keep_frozen(pinned: bool, changed: &str) -> bool {
-    pinned || changed.trim().is_empty()
+/// Whether the release's file ships: a pin wins over changed sources, except those under `own` (an error); otherwise
+/// only while the sources are unchanged.
+pub(crate) fn keep_frozen(pinned: bool, changed: &str, own: Option<&str>) -> Result<bool> {
+    if let Some(own) = own.filter(|own| pinned && changed.contains(own)) {
+        anyhow::bail!(
+            "{own} changed, and the pinned file would ship without it: remove the pin (the word `pin`)"
+        );
+    }
+    Ok(pinned || changed.trim().is_empty())
 }
 
-/// Replace the freshly built `bin/FPR_Emu.exe` of `kit` with the release's file when `FREEZE_SRC` is unchanged since the
-/// recorded commit. `Ok` also when the sources changed (it says so and the fresh build stays); `Err` when the release
-/// file cannot be had or does not match the hash (offline, a moved release): the caller warns and ships the fresh build.
-pub(crate) fn freeze_fpr_emu(root: &Path, kit: &Path) -> Result<()> {
+/// Replace the freshly built file of `kit` with the release's when its sources are unchanged since the recorded commit
+/// or it is pinned. `Ok` also when the sources changed (it says so and the fresh build stays); `Err` when a pin is stale
+/// or the release file cannot be had or does not match the hash (offline, a moved release): the caller decides.
+fn freeze(root: &Path, kit: &Path, frozen: &Frozen) -> Result<()> {
     use std::io::Read;
-    let text = fs::read_to_string(root.join(FREEZE_FILE))?;
-    let ([hash, tag, commit], pinned) = parse_freeze(&text)?;
+    let Frozen {
+        file,
+        record,
+        src,
+        own,
+    } = *frozen;
+    let text = fs::read_to_string(root.join(record))?;
+    let ([hash, tag, commit], pinned) = parse_freeze(&text).context(record)?;
     let sh = Shell::new()?;
     sh.change_dir(root);
-    // committed, uncommitted and new files since the commit
-    let changed = cmd!(sh, "git diff --name-only {commit} -- {FREEZE_SRC...}")
+    // committed, uncommitted and new files since the commit; --no-renames: a file moved away is listed where it was
+    let changed = cmd!(sh, "git diff --name-only --no-renames {commit} -- {src...}")
         .read()
         .with_context(|| format!("git cannot compare with {commit} (a shallow clone?)"))?;
-    let new = cmd!(
-        sh,
-        "git ls-files --others --exclude-standard -- {FREEZE_SRC...}"
-    )
-    .read()?;
+    let new = cmd!(sh, "git ls-files --others --exclude-standard -- {src...}").read()?;
     let changed = format!("{changed}\n{new}");
-    if !keep_frozen(pinned, &changed) {
+    if !keep_frozen(pinned, &changed, own).context(record)? {
         println!(
-            "FPR_Emu.exe: the frozen hash is stale, its sources changed since {commit}; built fresh:\n{}\nAfter the next release, put the new file's hash, tag and commit in {FREEZE_FILE}",
+            "{file}: the frozen hash is stale, its sources changed since {commit}; built fresh:\n{}\nAfter the next release, put the new file's hash, tag and commit in {record}",
             changed.trim()
         );
         return Ok(());
     }
     if pinned && !changed.trim().is_empty() {
         println!(
-            "FPR_Emu.exe: pinned to {tag} in {FREEZE_FILE}, its sources changed since {commit}:\n{}",
+            "{file}: pinned to {tag} in {record}, its sources changed since {commit}:\n{}",
             changed.trim()
         );
     }
@@ -342,7 +389,7 @@ pub(crate) fn freeze_fpr_emu(root: &Path, kit: &Path) -> Result<()> {
     let read = || -> Result<usize> {
         let mut ar = zip::ZipArchive::new(fs::File::open(&zip_path)?)?;
         Ok(ar
-            .by_name(&format!("{TOP_1718}/bin/FPR_Emu.exe"))?
+            .by_name(&format!("{TOP_1718}/{file}"))?
             .read_to_end(&mut bytes)?)
     }();
     let _ = fs::remove_file(&zip_path);
@@ -350,15 +397,15 @@ pub(crate) fn freeze_fpr_emu(root: &Path, kit: &Path) -> Result<()> {
     let got = sha256_hex(&bytes);
     ensure!(
         got == hash,
-        "the {tag} file is sha256 {got}, {FREEZE_FILE} says {hash}"
+        "the {tag} file is sha256 {got}, {record} says {hash}"
     );
-    fs::write(kit.join("bin/FPR_Emu.exe"), bytes)?;
+    fs::write(kit.join(file), bytes)?;
     let why = if pinned {
-        format!("pinned in {FREEZE_FILE}")
+        format!("pinned in {record}")
     } else {
         format!("sources unchanged since {commit}")
     };
-    println!("FPR_Emu.exe: the {tag} file, sha256 {got} ({why})");
+    println!("{file}: the {tag} file, sha256 {got} ({why})");
     Ok(())
 }
 
