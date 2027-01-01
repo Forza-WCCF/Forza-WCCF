@@ -1012,7 +1012,7 @@ pub(crate) fn guard_tests(ck: &mut Checks, kit: &Path) -> Result<()> {
     let mut c = Command::new(lw.join("test_logowin.exe"));
     c.arg(lw.join("winmm.dll"))
         .current_dir(&lw)
-        .env_remove("MXHOOK_LOG_DIR");
+        .env("MXHOOK_LOG_DIR", &lw);
     ck.run(
         "2017-18 hook winmm.dll: a start of logowin.exe is answered in-process, no new process",
         c,

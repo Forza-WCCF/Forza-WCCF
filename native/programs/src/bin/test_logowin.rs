@@ -2,13 +2,16 @@
 //! CreateProcessA of logowin.exe, made as control_Release makes it, must be answered in-process: success, no new
 //! process, a handle to this process that only queries (control's TerminateProcess on it fails), and the message in
 //! logowin_messages.txt in the current folder. Any other start passes on: this program started again (without arguments it
-//! exits 2) runs as a real process. The starts are made only once the import points into the hook; the test folder has no
+//! exits 2) runs as a real process, and the hook's log (MXHOOK_LOG_DIR is the current folder) says so; one Windows refuses
+//! is logged with its error, which the caller still reads. The starts are made only once the import points into the hook; the test folder has no
 //! logowin.exe, so even an unhooked call starts nothing.
 #[path = "../check.rs"]
 mod check;
 use check::{check, done, load, owner, target};
 use std::process::ExitCode;
-use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_FILE_NOT_FOUND, GetLastError, STILL_ACTIVE, SetLastError,
+};
 use windows_sys::Win32::System::Threading::{
     CreateProcessA, GetExitCodeProcess, GetProcessId, INFINITE, PROCESS_INFORMATION, STARTUPINFOA,
     TerminateProcess, WaitForSingleObject,
@@ -120,6 +123,39 @@ fn main() -> ExitCode {
             CloseHandle(pi.hProcess);
         }
     }
+    let started = pi.dwProcessId;
+    // SAFETY: NUL-terminated strings and live structs; the program does not exist
+    let (ok, err) = unsafe {
+        SetLastError(0);
+        let ok = CreateProcessA(
+            c"no_such_program.exe".as_ptr().cast(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            &si,
+            &mut pi,
+        );
+        (ok, GetLastError())
+    };
+    check(
+        ok == 0 && err == ERROR_FILE_NOT_FOUND,
+        "a refused start fails with Windows' own error",
+    );
+    let log =
+        std::fs::read_to_string(format!("mxhook_{}.log", std::process::id())).unwrap_or_default();
+    check(
+        log.contains(&format!("program start: {me} [\"{me}\"]"))
+            && log.contains(&format!("program start: {me} is pid {started}")),
+        "the hook's log has the start and its process id",
+    );
+    check(
+        log.contains("program start: no_such_program.exe FAILED, error 2"),
+        "the hook's log has the refused start and its error",
+    );
     check(
         std::fs::read_to_string(MESSAGES).unwrap_or_default() == text,
         "logowin_messages.txt has no line for it",
