@@ -203,6 +203,19 @@ jobs:
         with:
           name: dist-installer
           path: dist
+      # the installer job brings these two; a release without it still publishes them
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ !inputs.installer }}
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            crates/installer/LICENSE
+            crates/installer/THIRD-PARTY-LICENSES.json
+          sparse-checkout-cone-mode: false
+          path: src
+      - name: License and notices
+        if: ${{ !inputs.installer }}
+        run: cp src/crates/installer/LICENSE src/crates/installer/THIRD-PARTY-LICENSES.json dist/
       - name: SHA256SUMS.txt
         run: |
           # a candidate's files carry its version, a tag's files the tag's (`git describe` found the tag itself)
