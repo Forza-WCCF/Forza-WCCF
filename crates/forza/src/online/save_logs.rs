@@ -14,7 +14,8 @@
 //! may have it open), without its arcade guests' clubs. The access codes are also replaced in the logs (the Aime
 //! stand-ins log them) and blanked in the dumps (also as UTF-16 and packed BCD). When the ZIP is too big the log tails get shorter, down to
 //! 64 KB; only if that is still too big the saves are left out and the tails start again from full. `report.txt` says
-//! what of the save data was left out. `pc.txt`: Windows, CPU, RAM, GPUs and display (scrubbed like the logs).
+//! what of the save data was left out. `pc.txt`: Windows, CPU, RAM, GPUs, display and the antivirus programs by name
+//! (scrubbed like the logs).
 //! A hosting PC's arcade logs (`seat_broker.txt`, `match_relay.txt`) are in `data\logs` already.
 
 use rusqlite::{Connection, OpenFlags};
@@ -291,8 +292,8 @@ pub fn names(kit: &Path, game: Option<&Path>) -> Vec<String> {
         .collect()
 }
 
-/// `pc.txt`: Windows, the CPU (vendor matters: AMD and Intel can drift apart in a match), RAM, GPUs and the main
-/// display; "unknown" where a query fails.
+/// `pc.txt`: Windows, the CPU (vendor matters: AMD and Intel can drift apart in a match), RAM, GPUs, the main display
+/// and the antivirus programs Windows knows, on or off; "unknown" where a query fails.
 pub fn pc_text() -> String {
     let logical = std::thread::available_parallelism().map_or(0, std::num::NonZero::get);
     let mut t = format!("logical processors: {logical}\n");
@@ -329,6 +330,21 @@ pub fn pc_text() -> String {
         if gpus == 0 {
             t += "gpu: unknown\n";
         }
+        let av = r"SOFTWARE\Microsoft\Security Center\Provider\Av";
+        let found: Vec<String> = subkeys(av)
+            .iter()
+            .filter_map(|k| {
+                let key = format!(r"{av}\{k}");
+                let name = reg(&key, "DISPLAYNAME")?;
+                let state = reg(&key, "STATE").and_then(|s| s.parse().ok());
+                Some(format!("antivirus: {name}, {}\n", av_state(state)))
+            })
+            .collect();
+        t += &if found.is_empty() {
+            "antivirus: unknown\n".to_owned()
+        } else {
+            found.concat()
+        };
     }
     #[cfg(not(windows))]
     {
@@ -414,6 +430,47 @@ fn clubs_text(db: &Path, aime: u32) -> String {
             .collect(),
         Err(e) => format!("club: unknown ({e})\n"),
     }
+}
+
+/// An antivirus program's Security Center state: bits 12-15 are 1 while its protection is on. The number stays in the
+/// text, as Microsoft does not document it.
+#[cfg(windows)]
+fn av_state(state: Option<u32>) -> String {
+    match state {
+        Some(s) => format!(
+            "{} (state 0x{s:06X})",
+            if s >> 12 & 0xF == 1 { "on" } else { "off" }
+        ),
+        None => "state unknown".into(),
+    }
+}
+
+/// The names of the keys right under `key` in HKEY_LOCAL_MACHINE; none when it cannot be read.
+#[cfg(windows)]
+fn subkeys(key: &str) -> Vec<String> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumKeyW, RegOpenKeyExW,
+    };
+    let key: Vec<u16> = key.encode_utf16().chain([0]).collect();
+    let mut h = std::ptr::null_mut();
+    // SAFETY: a NUL-terminated path; `h` takes the opened key
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, key.as_ptr(), 0, KEY_READ, &mut h) } != 0 {
+        return vec![];
+    }
+    let mut buf = [0u16; 256]; // a key's name has 255 characters at most
+    let names = (0..)
+        .map_while(|i| {
+            // SAFETY: the open key and a buffer of the length given
+            let rc = unsafe { RegEnumKeyW(h, i, buf.as_mut_ptr(), buf.len() as u32) };
+            (rc == 0).then(|| {
+                let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                String::from_utf16_lossy(&buf[..end])
+            })
+        })
+        .collect();
+    // SAFETY: opened above, closed once
+    unsafe { RegCloseKey(h) };
+    names
 }
 
 /// A string or DWORD value under HKEY_LOCAL_MACHINE.
@@ -2209,6 +2266,8 @@ mod tests {
         let pc = String::from_utf8(read(&mut z, "pc.txt")).unwrap();
         for want in [
             "logical processors: ",
+            #[cfg(windows)]
+            "\nantivirus: ",
             "\n[session]\ncard: sha256:",
             ", Aime id 7 here, ",
             "\nclub: ",
@@ -2222,6 +2281,19 @@ mod tests {
         let (blob, _) = pack(d.path(), None, &scrub, TAIL, None).unwrap();
         let mut z = zip::ZipArchive::new(Cursor::new(blob)).unwrap();
         assert!(z.by_name("save/gamesvr/gamesvr.db").is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_antivirus_state_reads_on_or_off() {
+        // Defender on, then off, as Security Center records them
+        assert_eq!(av_state(Some(397_568)), "on (state 0x061100)");
+        assert_eq!(av_state(Some(393_472)), "off (state 0x060100)");
+        assert_eq!(av_state(None), "state unknown");
+        // the walk itself, on a key every Windows has
+        let keys = subkeys(r"HARDWARE\DESCRIPTION\System");
+        assert!(keys.iter().any(|k| k == "CentralProcessor"), "{keys:?}");
+        assert!(subkeys(r"SOFTWARE\no such key").is_empty());
     }
 
     #[test]

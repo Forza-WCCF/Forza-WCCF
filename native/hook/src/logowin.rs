@@ -45,12 +45,12 @@ pub use hook::install;
     any(feature = "e1011", feature = "e1718", feature = "e1718-server")
 ))]
 mod hook {
-    use crate::log::log;
+    use crate::log::{Text, log};
     use crate::patch::{Real, k32};
     use std::ffi::{CStr, c_void};
     use std::io::Write;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, DuplicateHandle, ERROR_FILE_NOT_FOUND, HANDLE, SetLastError,
+        CloseHandle, DuplicateHandle, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE, SetLastError,
     };
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -95,8 +95,22 @@ mod hook {
         pi: *mut PROCESS_INFORMATION,
     ) -> i32 {
         let Some(name) = super::answered(bytes(app), bytes(cmd)) else {
+            // logged before and after: a start that never returns leaves the first line alone (a 2017-18 client froze
+            // before FPR_Emu.exe came up, with nothing to say whether Windows held or refused it)
+            let (what, with) = (Text(if app.is_null() { cmd } else { app }), Text(cmd));
+            log!("program start: {what} [{with}]");
             // SAFETY: the game's own call, passed on
-            return unsafe { REAL.get()(app, cmd, pa, ta, inherit, flags, env, dir, si, pi) };
+            let ok = unsafe { REAL.get()(app, cmd, pa, ta, inherit, flags, env, dir, si, pi) };
+            if ok == 0 {
+                // SAFETY: reads this thread's last error, which `log!` keeps for the game
+                let err = unsafe { GetLastError() };
+                log!("program start: {what} FAILED, error {err}");
+            } else {
+                // SAFETY: Windows filled the game's PROCESS_INFORMATION
+                let pid = unsafe { pi.as_ref() }.map_or(0, |p| p.dwProcessId);
+                log!("program start: {what} is pid {pid}");
+            }
+            return ok;
         };
         let what =
             String::from_utf8_lossy(bytes(cmd).or(bytes(app)).unwrap_or_default()).into_owned();

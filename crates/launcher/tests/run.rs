@@ -681,7 +681,7 @@ fn missing_dlls_are_found_through_the_dlls_beside_the_program() {
     assert_eq!(missing("CG_here.dll"), ["d3dx9_99.dll"]);
 }
 
-/// Seat 1 hangs without a window: given up after its deadline, and ended with everything else.
+/// Seat 1 hangs without a window: given up after its deadline with a snapshot of it, and ended with everything else.
 #[test]
 fn a_seat_that_never_shows_its_window_is_given_up() {
     let top = tempfile::Builder::new().prefix("wccf-run-").tempdir().unwrap();
@@ -697,6 +697,16 @@ fn a_seat_that_never_shows_its_window_is_given_up() {
     let said = ui.text();
     assert_eq!(rc, run::FAILED, "{said}");
     assert!(said.contains("FAILED: seat 1's window did not come up"), "{said}");
+    let dumps: Vec<String> = fs::read_dir(kit.data().join("dumps"))
+        .expect("the hung seat left a snapshot")
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        matches!(&dumps[..], [one] if one.contains("_standin_client_") && one.ends_with("_lean.dmp")),
+        "one lean snapshot, which SAVE LOGS sends: {dumps:?}"
+    );
+    let log = fs::read_to_string(kit.logs().join("run_launcher.txt")).unwrap();
+    assert!(log.contains("memory snapshot (did not come up): "), "{log}");
 }
 
 /// The projector crashes (a server without a seat desk gives seat 1 the projector): seat 1 plays on; closing it ends
