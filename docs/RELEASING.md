@@ -179,6 +179,10 @@ as clean because an earlier scan did. What helps:
   build ships a fresh build and says why. After a release that changed `FPR_Emu.exe`, put its new hash, tag and commit
   in the file. The reproducibility jobs see the frozen file, so they no longer test that `FPR_Emu.exe` builds the same
   twice;
+- `overlay/forza_panel.dll` is pinned the same way to 1.0.1's file (`editions/2017-18/forza_panel.sha256`): Microsoft
+  flagged fresh 1.0.2 builds. Two rules are stricter: a change under `crates/panel` refuses the pin, and a release build
+  (any version without `-dev`) that cannot ship the pinned file fails. A local build warns and ships a fresh panel. The
+  next panel change removes the word `pin` and measures the new file; after that release, record its hash, tag and commit;
 - a program whose sources did not change keeps its bytes; do not rebuild it for a release, and do not change a
   program's bytes hoping the verdict clears: it is one engine's opinion of those bytes, measured to stay put;
 - the per-file scan of the candidate's bytes is the gate, and one clean scan never clears a file for good: the
