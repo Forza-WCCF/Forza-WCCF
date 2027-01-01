@@ -4,7 +4,8 @@
 #   candidate.sh find VERSION SHA     the newest candidate run's id on stdout, its dist left in cand-<id>/;
 #                                     exit 2 when there is none, the reasons on stderr
 #   candidate.sh verify DIR VERSION   every file in DIR is listed in SHA256SUMS.txt and matches it, and the files
-#                                     carry VERSION (names, version.txt in the 2017-18 ZIP)
+#                                     carry VERSION (names, version.txt in the 2017-18 ZIP); a candidate without any
+#                                     installer file passes and says so
 set -euo pipefail
 
 # "<hash> *<name>" (Git Bash's sha256sum, binary mode) and "<hash>  <name>" give the same name
@@ -36,7 +37,7 @@ find_candidate() {
 }
 
 verify() {
-  local dir=$1 v=$2 f
+  local dir=$1 v=$2 f want
   [ -f "$dir/SHA256SUMS.txt" ] || { echo "$dir: SHA256SUMS.txt is missing" >&2; return 1; }
   # the draft uploads every listed file except CHANGELOG.md, so nothing may be there unlisted (CHANGELOG.md included)
   if ! diff <(cd "$dir" && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%f\n' | LC_ALL=C sort) \
@@ -48,7 +49,14 @@ verify() {
     echo "$dir: files do not match SHA256SUMS.txt" >&2
     return 1
   fi
-  for f in "Forza-WCCF-2017-18-$v.zip" "Forza-WCCF-Installer-$v-windows-x64.exe"; do
+  want=("Forza-WCCF-2017-18-$v.zip")
+  # a tag push has no input: the list, which matches the files by now, says whether the dispatch built the installer
+  if names "$dir/SHA256SUMS.txt" | grep '^Forza-WCCF-Installer-' >/dev/null; then
+    want+=("Forza-WCCF-Installer-$v-windows-x64.exe")
+  else
+    echo "$dir: this candidate has no installer"
+  fi
+  for f in "${want[@]}"; do
     [ -f "$dir/$f" ] || { echo "$dir: $f is missing" >&2; return 1; }
   done
   f=$(unzip -p "$dir/Forza-WCCF-2017-18-$v.zip" Forza-WCCF-2017-18/version.txt | tr -d '\r\n') || {

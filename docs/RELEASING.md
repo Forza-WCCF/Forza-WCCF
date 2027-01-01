@@ -104,6 +104,9 @@ working with released clients (CI and the loopback server test); otherwise it is
    job summary names the commit, the run and the SHA-256 sums. A dispatch never publishes. `dist` is kept 14 days:
    the tag must come within that time, or the commit is dispatched again and that new build is the one played and
    tagged.
+   When only the installer fails the antivirus check, add `-f installer=false`: the release then ships the 2017-18 ZIP
+   and its `.sha256`, LICENSE and THIRD-PARTY-LICENSES.json. The newest published installer downloads the newest signed
+   package, so link that older release in the notes.
 4. The [stability gate](#stability-gate) runs on that candidate. A fix merges to `main`, then is cherry-picked onto
    `next` (or `next` is cut again, step 1) and dispatched again.
 5. Mark the `chore(release)` PR ready (`gh pr ready <n> -R Forza-WCCF/Forza-WCCF`), which starts its CI, and wait for
